@@ -7,6 +7,8 @@ Created on Wed Oct 29 11:30:48 2025
 
 
 #import basic lib
+import numpy
+
 #for plotting 
 from matplotlib.gridspec import GridSpec
 from matplotlib.figure import Figure
@@ -172,51 +174,52 @@ class ResampleFig(Figure):
         self.axs = self.subplots(self.num_graphs, 1, sharex=True)
         
                 
-    def plot_resample(self, data_init, data_resample, sample_list):
-                
-        num_sample = data_init.shape[0]
+    def plot_resample(self, resample, sample_list):
+        """resample : Dataset (sample, he, iteration_nb) produit par ResampleParser."""
+        
+        iteration = resample["iteration"].values.astype(int)
+        likelihood = resample["likelihood"].values
+        ft_kin = resample["ft_kin"].values               # (sample, iteration_nb)
+        he_kin = resample["he_kin"].values               # (sample, he, iteration_nb) : variation de l'eU en %
+        nb_he = resample["nb_he"].values.astype(int)     # (sample,)
+        num_sample = len(nb_he)
+
+        # un graphique pour la vraisemblance, un pour la cinétique FT, puis un par échantillon avec des données He
+        num_graphs = 2 + int((nb_he > 0).sum())
+        if num_graphs != self.num_graphs :
+            self.update_size(num_graphs)
 
         #premier graph likelihood
         graph_pos = 0
-        x = data_resample[0, 0, :].astype(int)
-        y = data_resample[0, 1, :].astype(float)
-        self.axs[graph_pos].plot(x, y, linestyle='-', color='red', linewidth = 0.5)
+        self.axs[graph_pos].plot(iteration, likelihood, linestyle='-', color='red', linewidth = 0.5)
         self.axs[graph_pos].set_ylabel('likelihood')
 
         #deuxieme graph FT kin
         graph_pos = 1
         for i in range(num_sample):
-            x = data_resample[i, 0, :].astype(int)
-            y = data_resample[i, 2, :].astype(float)
-            self.axs[graph_pos].plot(x, y, linestyle="-", color=sample_list.get_color_by_id(i))
+            self.axs[graph_pos].plot(iteration, ft_kin[i], linestyle="-", color=sample_list.get_color_by_id(i))
         self.axs[graph_pos].set_ylabel('FT kinetic\nparameters')
         
-        # Boucle sur chaque ligne de data_init
-        graph_pos = 1
+        # Boucle sur chaque échantillon
         for i in range(num_sample):
-            tempo_nb_he = int(data_init[i, 5])
             
-            if tempo_nb_he > 0 :
+            if nb_he[i] > 0 :
                 graph_pos = 1 + graph_pos
-                # Boucle sur le nombre de courbes à tracer pour ce subplot
+                # eU initial de chaque cristal (dans l'ordre des cristaux ayant un resample)
                 tab_eU_tempo = sample_list.get_tabeU_by_id(i)
+                crystals = [j for j in range(he_kin.shape[1]) if not numpy.isnan(he_kin[i, j]).all()]
 
-                for j in range(tempo_nb_he):
-                    x = data_resample[i, 0, :].astype(int)
-                    y = data_resample[i, 3 + j, :].astype(float)
-                    y_bis = tab_eU_tempo[j] * (1+(y/100))
+                for k, j in enumerate(crystals):
+                    if tab_eU_tempo is None or k >= len(tab_eU_tempo):
+                        continue
+                    y_bis = tab_eU_tempo[k] * (1+(he_kin[i, j]/100))
 
-                    # Tracer la courbe dans le subplot correspondant à l'index i
-                    self.axs[graph_pos].plot(x, y_bis, linestyle=self.linestyles[j % len(self.linestyles)], color=sample_list.get_color_by_id(i))
+                    # Tracer la courbe dans le subplot correspondant à l'échantillon
+                    self.axs[graph_pos].plot(iteration, y_bis, linestyle=self.linestyles[j % len(self.linestyles)], color=sample_list.get_color_by_id(i))
 
                 # Ajouter des labels et une légende à chaque subplot
                 sample = sample_list.get_sample_by_id(i)
                 self.axs[graph_pos].set_ylabel(sample.name_ + '\neU [ppm]')
-        
-        num_graphs = graph_pos + 1
-        
-        if num_graphs != self.num_graphs :
-            self.update_size(num_graphs)
         
         for i in range(num_graphs):
             # Masquer les axes x de tous les subplots sauf le premier et le dernier

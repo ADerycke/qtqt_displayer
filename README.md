@@ -19,6 +19,11 @@ It provides both a graphical user interface (GUI) and a command-line mode to exp
 
 ## VERSION - UP DATE
 
+* 1.1 : update to work with QTQt 6.0.0 and start of Claude code use to accelerate the code review / update 
+    - change all parser to convert it to classes that intergrate xarray dataarray export, or panda export (refont done with Claude)
+    - intergrate latest modification of Summary.txt (QTQt. >= 6.0.0)
+    - change in the RInversion class (data) to intergrate the parsing procedure in the class, making it easyear to re-use
+
 * 1.0.3.3 : 
     - bug correction for MacOS
 

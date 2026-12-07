@@ -22,6 +22,7 @@ from displayer.plotting.customfig import InverseFig, ResampleFig
 from displayer.core import savers, workers
 
 
+
 #for debug
 #import importlib
 
@@ -31,7 +32,7 @@ from displayer.core import savers, workers
 # filepath = savers.get_file()[0]
 current_dir = path.dirname(path.abspath(__file__))
 parent_dir = path.dirname(current_dir)
-filepaths = [parent_dir + '\examples\\test.txt']
+filepaths = [parent_dir + '\examples\\test recalibration (14.10.26).txt']
 filepath = filepaths[0]
 
 
@@ -114,11 +115,12 @@ data_inversion = RInversion()
 
 #get/load color dictionnary
 data_inversion.color_list, data_inversion.sample_list = parser.get_samples(QTQt_summary, file_name)
+#%%
+from displayer.data import parser
 data_inversion.info_list = parser.get_inversion_info(QTQt_summary)
 
 
-
-##%% get data from the file
+#%% get data from the file
 data_inversion.tabl_tT_history = parser.extract_tT_history(QTQt_summary)
 #optional files
 if not isinstance(QTQt_tto_fix, str):

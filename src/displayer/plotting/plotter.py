@@ -17,25 +17,50 @@ from pyrolite.util.time import Timescale
 from . import utils
 
 
-# === FIG : plot_iteration === plot_iteration(data_tT):
+# === HELPERS : lecture des Dataset produits par les parseurs ===
 
-def plot_iteration(plot_list, data_tT, info_list):
+MODEL_KEYS = {"like": "max_like", "post": "max_post", "expect": "expected", "mode": "max_mode"}
+
+def model_key(model):
+    """'Max Likelihood' / 'Max Posterior' / 'Expected' (ou 'like', 'post'...) -> nom dans la dimension 'model'."""
+    text = str(model).lower()
+    for part, key in MODEL_KEYS.items():
+        if part in text:
+            return key
+    return "max_like"
+
+
+def _model_values(dataset, variable, key):
+    """Tableau numpy de `variable` pour un modèle : (echantillon, ...) ; None si le modèle est absent."""
+    models = list(dataset["model"].values)
+    if key not in models:
+        return None
+    return dataset[variable].values[models.index(key)]
+
+
+def _trim(time, temp):
+    """Chemin (n, 2) sans les points de remplissage NaN."""
+    ok = ~(numpy.isnan(time) | numpy.isnan(temp))
+    return numpy.column_stack((time[ok], temp[ok]))
+
+
+# === FIG : plot_iteration === plot_iteration(tT_history, info_list):
+
+def plot_iteration(plot_list, tT_history, info_list):
     
     # == detail graph ==
     plot_like = plot_list[0]
     plot_post = plot_list[1]
     
+    step = tT_history["step"].values
+    
     # === graphique du like ===
     plot_like.clear()
-    x= data_tT[:,0,3]
-    y= data_tT[:,1,3]
-    plot_like.plot(x, y, color='red', linewidth = 0.5)
+    plot_like.plot(step, tT_history["likelihood"].values, color='red', linewidth = 0.5)
     
     # === graphique du Post ===
     plot_post.clear()
-    x= data_tT[:,0,3]
-    y_bis= data_tT[:,2,3]
-    plot_post.plot(x, y_bis, color='blue', linewidth = 0.5)
+    plot_post.plot(step, tT_history["posterior"].values, color='blue', linewidth = 0.5)
 
     # Defining the label
     total_time = utils.val_to_time_str(info_list['time total'])
@@ -82,76 +107,59 @@ def layout_iteration(plot_list, *, total_time = 'total time'):
 
 
 
-# === FIG : plot_pred_ages(data_He, data_FT) ===
+# === FIG : plot_pred_ages(He, FT, sample_list) ===
 
-def plot_pred_ages(plot_age, 
-                   tabl_He_like, tabl_He_post, tabl_He_expect, 
-                   tabl_FT_like, tabl_FT_post, tabl_FT_expect, 
-                   sample_list,*, model='like'):
+CRYSTAL_MARKERS = {0: "o", 1: "D", 2: "v"}      # apatite, zircon, autre ; sinon un pixel
+
+def plot_pred_ages(plot_age, He, FT, sample_list, *, model='like'):
+    """He : Dataset (model, echantillon, crystal_nb) ; FT : Dataset (model, echantillon) ; None si absent."""
     
     plot_age.clear()
+    key = model_key(model)
     
-    if 'Post' in model:
-        data_He = tabl_He_post
-        data_FT = tabl_FT_post
-        #txt_info = 'max posterior'
-    elif 'Expect' in model:
-        data_He = tabl_He_expect
-        data_FT = tabl_FT_expect
-        #txt_info = 'expected'
-    elif 'Like' in model:
-        data_He = tabl_He_like
-        data_FT = tabl_FT_like
-        #txt_info = 'max likelihood'
-        
     #plot the He data
-    if len(data_He) !=0 :
-        for i in range(data_He.shape[0]):
-            x = data_He[i,:,2].astype(dtype=float)
-            dx = data_He[i,:,3].astype(dtype=float)
-            y = data_He[i,:,0].astype(dtype=float)
-            dy = data_He[i,:,1].astype(dtype=float)
-            nom = data_He[i,0,8].values
-            
-            for j in range(len(x)):  #obligation d'itération pour le cas où des cristaux sont différents
-                crystal_num = data_He[i,j,9].astype(dtype=float)
-                if crystal_num==0 : #apatite
-                    crystal_type = "o"
-                elif crystal_num==1 : #zircon
-                    crystal_type = "D" 
-                elif crystal_num==2 : #other
-                    crystal_type = "v"
-                else:
-                    crystal_type = ","#pixel
-                
-                plot_age.scatter(x[j] , y[j], s=30,
-                                 color=sample_list.get_color_by_name(nom),
-                                 marker=crystal_type,
+    if He is not None and key in list(He["model"].values):
+        names = He["echantillon"].values
+        obs, d_obs = _model_values(He, "obs_age", key), _model_values(He, "obs_age_error", key)
+        pred, d_pred = _model_values(He, "pred_age", key), _model_values(He, "pred_age_error", key)
+        kind = _model_values(He, "crystal_type", key)
+        
+        for i, nom in enumerate(names):
+            color = sample_list.get_color_by_name(nom)
+            for j in range(obs.shape[1]):  #obligation d'itération pour le cas où des cristaux sont différents
+                if numpy.isnan(obs[i, j]) or numpy.isnan(pred[i, j]):
+                    continue
+                marker = CRYSTAL_MARKERS.get(int(kind[i, j]), ",") if not numpy.isnan(kind[i, j]) else ","
+                plot_age.scatter(obs[i, j], pred[i, j], s=30,
+                                 color=color,
+                                 marker=marker,
                                  label=nom,
                                  linewidths=0.5,
                                  edgecolors = "black",
                                  alpha=0.50)
-                plot_age.errorbar(x[j] , y[j], xerr=dx[j], yerr=dy[j],
-                                       fmt=crystal_type,
-                                       markersize=0,
-                                       ecolor=sample_list.get_color_by_name(nom))
+                plot_age.errorbar(obs[i, j], pred[i, j], xerr=d_obs[i, j], yerr=d_pred[i, j],
+                                  fmt=marker,
+                                  markersize=0,
+                                  ecolor=color)
     
     #plot the FT data
-    if len(data_FT) !=0 :
-        for i in range(data_FT.shape[0]):
-            x = data_FT[i,0,1].astype(dtype=float)
-            y = data_FT[i,0,0].astype(dtype=float)
-            dx = data_FT[i,0,3].astype(dtype=float)
-            dy = data_FT[i,0,2].astype(dtype=float)
-            nom = data_FT[i,0,4].values
-            plot_age.scatter(x , y, s=30,
-                             color=sample_list.get_color_by_name(nom),
+    if FT is not None and key in list(FT["model"].values):
+        names = FT["echantillon"].values
+        obs, d_obs = _model_values(FT, "obs_age", key), _model_values(FT, "obs_age_error", key)
+        pred, d_pred = _model_values(FT, "pred_age", key), _model_values(FT, "pred_age_error", key)
+        
+        for i, nom in enumerate(names):
+            if numpy.isnan(obs[i]) or numpy.isnan(pred[i]):
+                continue
+            color = sample_list.get_color_by_name(nom)
+            plot_age.scatter(obs[i], pred[i], s=30,
+                             color=color,
                              marker="s",
                              label=nom,
                              linewidths=0.5,
                              edgecolors = "black",
                              alpha=0.50)
-            plot_age.errorbar(x , y, xerr=dx, yerr=dy, fmt="s", markersize=0, ecolor=sample_list.get_color_by_name(nom))
+            plot_age.errorbar(obs[i], pred[i], xerr=d_obs[i], yerr=d_pred[i], fmt="s", markersize=0, ecolor=color)
 
     # Layout mandatory
     y_min, y_max = plot_age.get_ylim()
@@ -202,9 +210,10 @@ def layout_pred_ages(plot_age, *, tick_pos = (-1,-1)):
         plot_age.yaxis.set_minor_locator(MultipleLocator(minor))
 
 
-# === FIG : plot_LFT(data_LFT, data_FT) === note : bar position on QTQt are not the same ansd can note be reproduce simply....
+# === FIG : plot_LFT(FT_length, sample_list) === note : bar position on QTQt are not the same ansd can note be reproduce simply....
 
-def plot_LFT(plot_list, data_LFT, sample_list, *, model='Like'):
+def plot_LFT(plot_list, FT_length, sample_list, *, model='Like'):
+    """FT_length : Dataset (model, echantillon, length) avec 'obs_bar' (histogramme) et 'curve' (prédiction)."""
     
     # == detail graph ==
     plot_FT = plot_list[0]
@@ -213,40 +222,31 @@ def plot_LFT(plot_list, data_LFT, sample_list, *, model='Like'):
     plot_FT.clear()
     plot_FT_bis.clear()
     
-    if 'Like' in model:
-        data_type = 2
-    elif 'Post' in model:
-        data_type = 3
-    elif 'Expect' in model:
-        data_type = 4
-    
-    #gestion de la largeur et transparence des barres
-    nb_LFT = 0
-    for n in range(data_LFT.shape[0]):
-        if numpy.nansum(data_LFT[n,:,1].astype(dtype=float)) > 0:
-            nb_LFT=nb_LFT+1
-    
-    width = 0.8
-    if nb_LFT == 1 :
-        alpha_FT = 0.5
-    else:
-        alpha_FT = 0.1
-    
-    #ajout des barre (stacker les une sur les autres pour plus de lisibilité)
-    for n in range(data_LFT.shape[0]):
-        if numpy.nansum(data_LFT[n,:,1].astype(dtype=float)) > 0:
-            #nb_LFT_bis = nb_LFT_bis+1
-            x = data_LFT[n,:,0].astype(dtype=float)
-            y_curve = data_LFT[n,:,data_type].astype(dtype=float)
-            y_bar = data_LFT[n,:,1].astype(dtype=float)
-            
-            nom = data_LFT[n,0,5]
-            color = sample_list.get_color_by_name(nom)
-            
-            color = to_rgba(color)[:3] # recuperation du rgb
-            
-            plot_FT.bar(x - 0.5, y_bar, width=width, align='center', facecolor=(*color, alpha_FT), edgecolor=(*color, 1.0), linewidth=1)
-            plot_FT_bis.plot(x, y_curve, color=sample_list.get_color_by_name(nom), linewidth=3, alpha=1)
+    if FT_length is not None and model_key(model) in list(FT_length["model"].values):
+        key = model_key(model)
+        names = FT_length["echantillon"].values
+        x = FT_length["length"].values
+        curves = _model_values(FT_length, "curve", key)                           # (echantillon, length)
+        bars = FT_length["obs_bar"].values[list(FT_length["model"].values).index("max_like")]   # observé : identique pour tous les modèles
+        
+        #gestion de la largeur et transparence des barres
+        has_data = [numpy.nansum(bars[n]) > 0 for n in range(len(names))]
+        nb_LFT = sum(has_data)
+        
+        width = 0.8
+        if nb_LFT == 1 :
+            alpha_FT = 0.5
+        else:
+            alpha_FT = 0.1
+        
+        #ajout des barre (stacker les une sur les autres pour plus de lisibilité)
+        for n, nom in enumerate(names):
+            if has_data[n]:
+                color = sample_list.get_color_by_name(nom)
+                color = to_rgba(color)[:3] # recuperation du rgb
+                
+                plot_FT.bar(x - 0.5, bars[n], width=width, align='center', facecolor=(*color, alpha_FT), edgecolor=(*color, 1.0), linewidth=1)
+                plot_FT_bis.plot(x, curves[n], color=color, linewidth=3, alpha=1)
 
     y_min, y_max = plot_FT.get_ylim()
     major, minor = utils.get_scale((y_max - y_min))
@@ -296,10 +296,17 @@ def layout_LFT(plot_list, *, tick_pos = (-1,-1)):
         plot_FT.xaxis.set_minor_locator(MultipleLocator(1))
 
 
-# === FIG : plot_histoire(data_tT_plot, data_Chemin_plot, data_Chemin_vertical, data_constrain, *, classement='Max like', gradiant=30, surface_t=10, time_min=-1, time_max=0, temp_min=-10, temp_max=0, constante=[0], vertical_profile=False):
- 
-def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
-                  data_stat=None, enveloppe="vide", grid_info = [],
+# === FIG : plot_histoire(tT_history, tT_pred, constrain, *, sample_list, grid, ...) ===
+
+PREDICTED_MODELS = {"Max Likelihood": "max_like", "Max Posterior": "max_post",
+                    "Max Mode": "max_mode", "Expected": "expected"}
+
+def _is_sample_id(value):
+    return str(value).isdigit()
+
+
+def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
+                  sample_list=None, grid=None,
                   tqdm_stream='',
                   
                   history='all', color='Max like', classement='Max like', 
@@ -308,7 +315,9 @@ def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
                   constante=[0], colormap=[''],
                   
                   parameters=None,
-                  ):   
+                  ):
+    """tT_history : Dataset (iteration, point) ; tT_pred : Dataset (model, sample_id, point) ;
+    constrain : Dataset (constrain_n) ; grid : Dataset (sample, temperature, time), optionnel (heatmap)."""
     
     # == detail graph ==
     custom_fig = plot_list[0]
@@ -340,154 +349,122 @@ def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
     y_max=temp_max
     y_min=temp_min
     
-    # == Filter the non-used t(T) paths for the predicted vertical
-    filters = []
-    if "Max Likelihood" in predicted_path:
-        filter_like = numpy.where(data_Chemin_pred.loc[:,1,2] == "Max Like")[0]
-        filters.append(filter_like)
-    if "Max Posterior" in predicted_path:
-        filter_post = numpy.where(data_Chemin_pred.loc[:,1,2] == "Max Post")[0]
-        filters.append(filter_post)
-    if "Max Mode" in predicted_path:
-        filter_mode = numpy.where(data_Chemin_pred.loc[:,1,2] == "Max Mode")[0]
-        filters.append(filter_mode)
-    if "Expected" in predicted_path:
-        filter_expect = numpy.where(data_Chemin_pred.loc[:,1,2] == "EXPECTED")[0]
-        filters.append(filter_expect)
-    # add the envelopp - on garde les matchs
+    one_sample = _is_sample_id(main_sample)
+    if one_sample:
+        main_sample = int(main_sample)
+    
+    # == Chemins prédits : liste de (modèle, id de l'échantillon, chemin (n, 2)) ==
+    wanted = [PREDICTED_MODELS[name] for name in predicted_path if name in PREDICTED_MODELS]
     if history == 'simple':
-        filter_envelop = numpy.where(['Envelop' in val  for val in data_Chemin_pred.loc[:, 1, 2].values])[0]
-        filters.append(filter_envelop)
+        wanted += ["env_sup", "env_inf"]
     
-    # filter if only one sample need
-    if str(main_sample).isdigit() :
-        #note : dico have an key "name" also
-        filter_sample = numpy.where([sample == main_sample for sample in data_Chemin_pred.loc[:, 0, 2].values])[0]
-        sample_filter = filter_sample
+    models = list(tT_pred["model"].values)
+    sample_ids = [int(i) for i in tT_pred["sample_id"].values]
+    all_time, all_temp = tT_pred["time"].values, tT_pred["temp"].values
     
-    # Application des filtres OU pour les premiers filtres
-    if len(filters) > 0:
-        combined_filter = filters[0]
-        for filter in filters[1:]:
-            combined_filter = numpy.union1d(combined_filter, filter)  # Union (OU)
-    else:
-        combined_filter = numpy.array([], dtype=int)
+    predicted = []   # (model, sample_id, path)
+    for m, model in enumerate(models):
+        if model not in wanted:
+            continue
+        for n, sample_id in enumerate(sample_ids):
+            if one_sample and sample_id != main_sample:
+                continue
+            path = _trim(all_time[m, n], all_temp[m, n])
+            if len(path) > 0:
+                predicted.append((model, sample_id, path))
     
-    # Application du filtre ET pour le sample
-    if str(main_sample).isdigit() :
-        combined_filter = numpy.intersect1d(combined_filter, sample_filter)  # Intersection (ET)
-    data_Chemin_pred_filtered = data_Chemin_pred.sel(Chemin=data_Chemin_pred.Chemin.isin(combined_filter))
-
+    def color_of(sample_id):
+        return sample_list.get_color_by_id(sample_id) if sample_list is not None else "black"
     
-    # simlificate the data_array for plotting decouper 
-    data_Chemin_pred_filtered_clean = data_Chemin_pred_filtered.drop_sel(X=[2])
-    data_Chemin_pred_filtered_clean = data_Chemin_pred_filtered_clean.drop_sel(Y=[0])
-    data_Chemin_pred_filtered_clean = data_Chemin_pred_filtered_clean.astype(float)
-
     # == built data for envelopp ploting :
     if history == 'simple':
-        all_env_time = {} #X
-        all_env_sup = {}  #Y
-        all_env_inf = {}  #Y
-        all_env_color = {}
-        
-        mem = ''
-        for n in range(data_Chemin_pred_filtered.shape[0]):
-            sample = data_Chemin_pred_filtered[n,0,2].values.item() 
-            type_info = str(data_Chemin_pred_filtered[n,1,2].values.item())
-            
-            if sample.id_ != mem :
-                mem = sample.id_
-                env = 0
-            
-            if 'Envelop' in type_info :
-                env += 1
-    
-                if env == 1:
-                    tempo_time = data_Chemin_pred_filtered[n, :, 0].astype(dtype=float)
-                    tempo_temp_sup = data_Chemin_pred_filtered[n, :, 1].astype(dtype=float)
-                else:
-                    tempo_temp_inf = data_Chemin_pred_filtered[n, :, 1].astype(dtype=float)
-                
-                    all_env_time[mem] = tempo_time
-                    all_env_sup[mem] = tempo_temp_sup
-                    all_env_inf[mem] = tempo_temp_inf
-                    all_env_color[mem] = sample.color_ 
-
-    
+        envelopes = {}   # sample_id -> {"env_sup": path, "env_inf": path}
+        for model, sample_id, path in predicted:
+            if model in ("env_sup", "env_inf"):
+                envelopes.setdefault(sample_id, {})[model] = path
     
     # == Filter data if 'heatmap' represenation rather than 'all'
-    if history == "heatmap" and data_stat is not None:
-        # Initialisation des structures pour stocker les résultats
-        all_X = []
-        all_Y = []
-        all_Z_masked = []
+    if history == "heatmap" and grid is not None:
+        all_X, all_Y, all_Z_masked, all_env = [], [], [], []
         max_Y_heatmap = -1
         max_X_heatmap = -1
         
+        nb_time_all = grid["nb_time"].values
+        n_row_all = grid["n_row"].values
+        nb_tempe_all = grid["nb_tempe"].values
+        time_step_all = grid["time_step"].values
+        max_tempe_all = grid["max_tempe"].values
+        
         # Boucle sur tous les échantillons
-        for n in range(len(grid_info)):
-            # Création de la grille temps/température
-            X_Time = numpy.arange(0, grid_info[n]["nb_time"] * grid_info[n]["time_step"],
-                              grid_info[n]["time_step"])
-            Y_Temp = numpy.linspace(-grid_info[n]["max_tempe"],
-                                grid_info[n]["nb_tempe"]-grid_info[n]["max_tempe"],
-                                grid_info[n]["nb_tempe"])
+        for n in range(len(nb_time_all)):
+            n_row, nb_tempe = int(n_row_all[n]), int(nb_tempe_all[n])
+            time_step, max_tempe = float(time_step_all[n]), float(max_tempe_all[n])
+            
+            # Création de la grille temps/température (n_row = nb_time + 1 colonnes, de t = 0 à t = nb_time * time_step)
+            X_Time = numpy.arange(n_row) * time_step
+            Y_Temp = numpy.linspace(-max_tempe, nb_tempe - max_tempe, nb_tempe)
             X, Y = numpy.meshgrid(X_Time, Y_Temp)
         
             # Extraction des données pour l'échantillon courant
-            Z = data_stat[n, :, :]
+            Z = grid["prob"].values[n, :nb_tempe, :n_row]
         
             # select the sample to display and hide the data near 0
-            no_nul_data_stat = Z.where(Z != 0)
-            Z_masked = numpy.ma.masked_less(Z, no_nul_data_stat.min())
+            non_null = Z[numpy.isfinite(Z) & (Z != 0)]
+            threshold = non_null.min() if non_null.size else 0
+            Z_masked = numpy.ma.masked_less(numpy.nan_to_num(Z), threshold)
+            
+            # enveloppes de ce sample
+            env = {f"{tag}_{side}": grid[f"env_{tag}_{side}"].values[n, :n_row]
+                   for tag in ("068", "096", "100") for side in ("min", "max")}
         
             # Stockage des résultats
             all_X.append(X)
             all_Y.append(Y)
             all_Z_masked.append(Z_masked)
+            all_env.append(env)
             
             # calculate max for the range (latter min and max)
-            valid = ~Z_masked.mask
-            max_Y_heatmap = max(max_Y_heatmap, Y_Temp[numpy.where(valid)[0]].max())
-            max_X_heatmap = max(max_X_heatmap, X_Time[numpy.where(valid)[1]].max())
-            
-        
-    # == Order t(T) paths if  and color
+            valid = ~numpy.ma.getmaskarray(Z_masked)
+            if valid.any():
+                max_Y_heatmap = max(max_Y_heatmap, Y_Temp[numpy.where(valid)[0]].max())
+                max_X_heatmap = max(max_X_heatmap, X_Time[numpy.where(valid)[1]].max())
+    
+    # == Order t(T) paths and color
     if 'all' in history :
-        if 'Like' in color:
-            a=1
-        elif 'Post' in color:
-            a=2
-        if 'Iter' in classement:
-            a=0
-            
+        values = {"step": tT_history["step"].values,
+                  "likelihood": tT_history["likelihood"].values,
+                  "posterior": tT_history["posterior"].values}
+        color_key = 'posterior' if 'Post' in color else 'likelihood'
+        order_key = ('step' if 'Iter' in classement else
+                     'posterior' if 'Post' in classement else 'likelihood')
+        
+        index = numpy.arange(len(values["step"]))
         if 'downscale' in history:
-            data_tT_downscale = utils.tT_downscale(data_tT, y_index=a)
-            data_tT_trie = data_tT_downscale.sortby(data_tT[:,a,3])
-        else:
-            data_tT_trie = data_tT.sortby(data_tT[:,a,3])
-
-        data_color = data_tT_trie[:,a,3]
-        # simlificate the data_array for plotting decouper 
-        data_tT_plot = data_tT_trie.drop_sel(X=[2,3])
+            index = utils.tT_downscale(values[color_key])
+        
+        # tri : les valeurs les plus hautes sont dessinées en dernier
+        index = index[numpy.argsort(values[order_key][index], kind="stable")]
+        
+        data_color = values[color_key][index]
+        # (iteration, point, 2) : les points de remplissage NaN interrompent simplement la ligne
+        data_tT_plot = numpy.stack((tT_history["time"].values[index], tT_history["temp"].values[index]), axis=-1)
         
 
     #init min and max :
     if x_max == -1 :
         if 'all' in history :
-            x_max = data_tT_plot[:,:,0].max()*1.05
+            x_max = numpy.nanmax(data_tT_plot[:,:,0])*1.05
         elif history == 'heatmap':
             x_max = max_X_heatmap*1.05
         else:
-            x_max = data_Chemin_pred_filtered_clean[:,:,0].max()*1.05
+            x_max = max(numpy.nanmax(p[:, 0]) for _, _, p in predicted)*1.05
     if y_max == -1 :
         if 'all' in history :
-            y_max = data_tT_plot[:,:,1].max()*1.05
+            y_max = numpy.nanmax(data_tT_plot[:,:,1])*1.05
         elif history == 'heatmap':
             y_max = max_Y_heatmap*1.05
         else:
-            y_max = data_Chemin_pred_filtered_clean[:,:,1].max()*1.05
+            y_max = max(numpy.nanmax(p[:, 1]) for _, _, p in predicted)*1.05
     if x_min == -1 : x_min = 0
     if y_min == -1 : y_min = 0
     
@@ -498,10 +475,10 @@ def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
     # == Paths and legend layout
     #paths 
     if 'all' in history:
-        if 'Like' in color:
-            text_legend_1 = 't(T) path likelihood'
-        elif 'Post' in color:
+        if 'Post' in color:
             text_legend_1 = 't(T) path posterior'
+        else:
+            text_legend_1 = 't(T) path likelihood'
     elif history=='simple':
         text_legend_1 = ''
     elif history=='heatmap':
@@ -513,39 +490,22 @@ def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
     else:
         cmap = colormap
 
-    # == Simple path layout
-    chemin_style = ["--" for x in range(data_Chemin_pred_filtered.shape[0])]
-    chemin_color = ["black" for x in range(data_Chemin_pred_filtered.shape[0])]
-    chemin_width = [1 for x in range(data_Chemin_pred_filtered.shape[0])]
-
-    for n in range(data_Chemin_pred_filtered.shape[0]):
-        sample = data_Chemin_pred_filtered[n,0,2].values.item() 
-        type_info = str(data_Chemin_pred_filtered[n,1,2].values.item())
-        
-        if 'max like' in type_info.lower() :
-            chemin_style[n]= 'dashed'
-            chemin_color[n]= 'blue'
-            chemin_width[n]= 1.5
-        
-        elif 'max post' in type_info.lower():
-            chemin_style[n]= 'dashed'
-            chemin_color[n]= 'white'
-            chemin_width[n]= 1.5
-        
-        elif 'max mode' in type_info.lower():
-            chemin_style[n]= 'dotted'
-            chemin_color[n]= 'grey'
-            chemin_width[n]= 0.5
-        
-        elif 'expect' in type_info.lower():
-            chemin_style[n]= 'solid'
-            chemin_color[n]= sample.color_
-            chemin_width[n]= 4
-        
-        elif 'envelop' in type_info.lower():
-            chemin_style[n]= 'dotted'
-            chemin_color[n]= sample.color_
-            chemin_width[n]= 1.5
+    # == Simple path layout (les enveloppes sont tracées à part par fill_between)
+    drawn = [(model, sample_id, path) for model, sample_id, path in predicted
+             if model not in ("env_sup", "env_inf")]
+    chemin_style, chemin_color, chemin_width = [], [], []
+    for model, sample_id, _ in drawn:
+        if model == 'max_like':
+            style, line_color, width = 'dashed', 'blue', 1.5
+        elif model == 'max_post':
+            style, line_color, width = 'dashed', 'white', 1.5
+        elif model == 'max_mode':
+            style, line_color, width = 'dotted', 'grey', 0.5
+        else:   # expected
+            style, line_color, width = 'solid', color_of(sample_id), 4
+        chemin_style.append(style)
+        chemin_color.append(line_color)
+        chemin_width.append(width)
 
 
     # == Plot exploration t(T) paths 
@@ -572,23 +532,23 @@ def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
         legende_1 = custom_fig.colorbar(t_T_path_graph,cax=plot_hist_legen, orientation="vertical", aspect = 40, label=text_legend_1)
         legende_1.ax.tick_params(labelsize='x-small', labelrotation=45)
     
-    elif history == 'heatmap':  #add meshgrid and envelopp
+    elif history == 'heatmap' and grid is not None:  #add meshgrid and envelopp
         
         #security
-        if not str(main_sample).isdigit() : main_sample = 0
+        if not one_sample : main_sample = 0
     
         #heatmap
         t_T_path_graph = plot_history.contourf(all_X[main_sample], all_Y[main_sample], all_Z_masked[main_sample], 25, cmap=cmap, alpha=1)
         
         #envelop
-        for cle, valeur in enveloppe[main_sample].items():
-            if "068" in cle : color = "white"
-            if "096" in cle : color = "gray"
-            if "100" in cle : color = "black"
+        for cle, valeur in all_env[main_sample].items():
+            if "068" in cle : line_color = "white"
+            if "096" in cle : line_color = "gray"
+            if "100" in cle : line_color = "black"
             #lissage
             spline = UnivariateSpline(all_X[main_sample][0], valeur) 
             y_smooth = spline(all_X[main_sample][0])
-            plot_history.plot(all_X[main_sample][0], y_smooth, color = color, linewidth=0.75, alpha=0.75)
+            plot_history.plot(all_X[main_sample][0], y_smooth, color = line_color, linewidth=0.75, alpha=0.75)
         
         #legende
         plot_hist_legen.set_visible(True)
@@ -596,40 +556,35 @@ def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
         legende_1.ax.tick_params(labelsize='x-small', labelrotation=0)
         
     elif history == 'simple': #add envoloppe rather than t(T) paths
-        if str(main_sample).isdigit(): # cas one sample to plot 
-            plot_history.fill_between(
-                all_env_time[main_sample],
-                all_env_sup[main_sample],
-                all_env_inf[main_sample],
-                alpha=0.2,
-                color=all_env_color[main_sample]
-            )
-        else:
-            for n in range(len(all_env_time)):
+        for sample_id, env in envelopes.items():
+            if "env_sup" in env and "env_inf" in env:
+                # les deux enveloppes partagent l'axe du temps
                 plot_history.fill_between(
-                                        all_env_time[n],all_env_sup[n],all_env_inf[n],
-                                        alpha=0.2,
-                                        color=all_env_color[n]
-                                        )
+                    env["env_sup"][:, 0],
+                    env["env_sup"][:, 1],
+                    env["env_inf"][:, 1],
+                    alpha=0.2,
+                    color=color_of(sample_id)
+                )
             
         #legende
         plot_hist_legen.set_visible(False)
 
     
     # == Plot predicted t(T) paths 
-    chemin = LineCollection(data_Chemin_pred_filtered_clean,
-                                      colors = chemin_color,
-                                      linewidths=2,
-                                      linestyles=chemin_style,
-                                      alpha=0.75)
-    plot_history.add_collection(chemin)
+    if drawn:
+        chemin = LineCollection([path for _, _, path in drawn],
+                                colors = chemin_color,
+                                linewidths=2,
+                                linestyles=chemin_style,
+                                alpha=0.75)
+        plot_history.add_collection(chemin)
 
-
-    # === plot the expected path to add another scale (depth) ===
-    x = data_Chemin_pred_filtered_clean[0,0].astype(dtype=float)
-    y = data_Chemin_pred_filtered_clean[0,1].astype(dtype=float)
-    y_bis = numpy.divide(y-surface_t,gradiant)
-    plot_history_bis.plot(x, y_bis, color='red', alpha=0) #transparent path    
+        # === plot the expected path to add another scale (depth) ===
+        x = drawn[0][2][:, 0]
+        y = drawn[0][2][:, 1]
+        y_bis = numpy.divide(y-surface_t,gradiant)
+        plot_history_bis.plot(x, y_bis, color='red', alpha=0) #transparent path    
     
     
     # == additionnale data to plot
@@ -640,29 +595,22 @@ def plot_histoire(plot_list, data_tT, data_Chemin_pred, data_constrain, *,
                                 color='black', alpha = 0.5, linestyle='--', zorder=4)
 
     #add the boxes (exploration box, constrains...)
-    for n in range(data_constrain.shape[0]):
-        if data_constrain[n,4] == "explo_box":
-            color='grey'
-            size = 0.5
-            tiret = '--'
-            fill = False
-        elif data_constrain[n,4] == "external_contraint":
-            color='black'
-            size = 1
-            tiret = '-'
-            fill = True
-        elif data_constrain[n,4] == "sample_contraint":
-            color='green'
-            size = 1
-            tiret = '-'
-            fill = True
-        time_ori =float(data_constrain[n,0])+float(data_constrain[n,1])
-        time_d =float(data_constrain[n,1])*2
-        temp_ori =float(data_constrain[n,2])+float(data_constrain[n,3])
-        temp_d =float(data_constrain[n,3])*2
-        plot_history.add_patch(Rectangle((time_ori,temp_ori), -time_d, -temp_d,
-                                         alpha= 0.5, linestyle= tiret, linewidth = size,
-                                         edgecolor=color, facecolor='white', fill=fill, zorder=3))
+    if constrain is not None:
+        for n in range(constrain.sizes["constrain_n"]):
+            kind = str(constrain["kind"].values[n])
+            if kind == "explo_box":
+                edge, size, tiret, fill = 'grey', 0.5, '--', False
+            elif kind == "sample_contraint":
+                edge, size, tiret, fill = 'green', 1, '-', True
+            else:   # external_contraint
+                edge, size, tiret, fill = 'black', 1, '-', True
+            time_ori = constrain["time"].values[n] + constrain["dtime"].values[n]
+            time_d = constrain["dtime"].values[n] * 2
+            temp_ori = constrain["temp"].values[n] + constrain["dtemp"].values[n]
+            temp_d = constrain["dtemp"].values[n] * 2
+            plot_history.add_patch(Rectangle((time_ori,temp_ori), -time_d, -temp_d,
+                                             alpha= 0.5, linestyle= tiret, linewidth = size,
+                                             edgecolor=edge, facecolor='white', fill=fill, zorder=3))
         
     # === Layout updated ==    
     #axes min-max

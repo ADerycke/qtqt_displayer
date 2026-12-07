@@ -1,1280 +1,1052 @@
-# IMPORT LIBRARY
+"""Parseurs QTQt : un parseur = une classe autonome (pas de classe mère).
 
-#basic librairy
+Parseurs : SampleParser, InversionInfoParser (summary) | HeAgeParser, FTAgeParser, FTLengthParser,
+TtPredParser, TtHistoryParser, GridHistoryParser, ConstrainParser, ResampleParser.
+Les fonctions partagées (clean_name, to_float, grab, find_envelop...) sont dans utils.py.
+
+Schéma commun à chaque parseur
+------------------------------
+    parser = XxxParser(data=df)        # ou XxxParser() puis parser.process_file(df)
+    ds = parser.to_xarray()            # xarray.Dataset, ou None s'il n'y a rien
+    df = parser.to_pandas()            # seulement pour les parseurs « tabulaires »
+
+* machine à états  : feed(text, idx) met à jour l'état ou produit un record
+* records          : une dataclass(slots=True) par parseur (valeurs typées)
+* constantes       : FILTER_PATTERN, regex... en attributs de classe
+* sortie           : Dataset dense, NaN pour les valeurs absentes
+
+Conventions de dimensions communes
+----------------------------------
+    model        : "max_like" | "max_post" | "expected" (+ "max_mode", "env_sup", "env_inf" pour t(T))
+    echantillon  : nom de l'échantillon (fichier de données)
+    crystal_nb   : numéro d'ordre du cristal dans l'échantillon (He)
+    sample_id    : numéro « Sample ID » du fichier de sortie (t(T), grille, resample)
+"""
+import re
+import warnings
+from dataclasses import dataclass, asdict
+
 import numpy
-from xarray import DataArray
-from pandas import DataFrame
-from pandas import to_numeric, concat
-from pandas import Series
+import pandas
+from pandas import to_numeric
 
-
-#internal lib
 from . import utils
-from .datatypes import SampleList
+from .utils import clean_name, to_float, grab
 
-# === GET SAMPLES color and name ===
 
-def get_samples(data, summary_name, *, tab_color=None, tab_sample=None):
+# =============================================================================
+# OUTILS PARTAGÉS (fonctions, pas de classe mère)
+# =============================================================================
+MODEL_ORDER = ("max_like", "max_post", "expected")
+_MODEL_MARKERS = (("Max Like", "max_like"), ("Max Post", "max_post"), ("EXPECTED", "expected"))
 
-    if tab_sample is None:
-        tab_sample = SampleList(summary_name)
-    else:
-        #update the summary name to avoid duplicate ID
-        tab_sample.summary_name_ = summary_name
-        
-    if tab_color is None:
-        tab_color = utils.init_color_table()
 
-    # --- Nombre de fichiers ---
-    nb_file = int(data.iloc[0, 0])
+def _model_of(text):
+    """'Max Like' / 'Max Post' / 'EXPECTED' en début de ligne -> nom du modèle, sinon None."""
+    for marker, model in _MODEL_MARKERS:
+        if text.startswith(marker):
+            return model
+    return None
 
-    # --- Extraction des noms ---
-    filespaths = data.iloc[1: nb_file + 1, 0].astype(str)
-    
-    filespaths = (
-        filespaths
-        # split information
-        .str.split(' : ')
-        .str[0]
-        )
-    
 
-    # built or complete the samples list 
-    for i, filepath in enumerate(filespaths):
-        tab_sample.add_sample(filepath, i, tab_color)
+def _text_lines(data):
+    """Lignes de la 1re colonne (Series), sans les lignes vides.
 
-    return tab_color, tab_sample
-
-# === GET INFO ===
-
-def get_inversion_info(data):
+    read_csv supprime les lignes vides ; plusieurs parseurs lisent à des décalages fixes (ex. « 4 lignes
+    sous 'FT age' »). En les retirant ici, le résultat est le même quel que soit le mode de lecture du fichier
+    (read_csv, ou readlines / splitlines qui gardent les lignes vides).
     """
-    Parameters
-    ----------
-    data : dataframe of the full summary file
+    col = data.iloc[:, 0].astype(str)
+    return col[col.str.strip() != ""].reset_index(drop=True)
 
-    Returns
-    -------
-    info_list : list of the data inversion parameters and statistiques
 
+def _scan(data, pattern):
+    """Toutes les lignes (liste) + positions de celles qui matchent `pattern` (filtre vectorisé)."""
+    col = _text_lines(data)
+    mask = col.str.contains(pattern, na=False).to_numpy()
+    return col.tolist(), numpy.flatnonzero(mask)
+
+
+def _float_block(lines, ncols):
+    """Bloc de lignes de texte -> tableau (n, ncols) de float (NaN si illisible / trop court)."""
+    out = numpy.full((len(lines), ncols), numpy.nan)
+    for i, line in enumerate(lines):
+        for j, tok in enumerate(line.split()[:ncols]):
+            out[i, j] = to_float(tok)
+    return out
+
+
+def _first_seen(values):
+    """Valeurs uniques dans leur ordre d'apparition."""
+    return list(dict.fromkeys(values))
+
+
+def _model_order(models, full=MODEL_ORDER):
+    present = set(models)
+    return [m for m in full if m in present]
+
+
+def _drop_duplicates(df, cols, what):
+    """Deux entrées pour la même clé : on garde la première et on prévient."""
+    dup = df.duplicated(cols, keep="first")
+    if dup.any():
+        warnings.warn(f"{what}: {int(dup.sum())} doublon(s) sur {list(cols)} ignoré(s)")
+        df = df[~dup]
+    return df
+
+
+def _dense_dataset(df, dims, orders, var_dims=None):
+    """DataFrame « à plat » -> Dataset dense.
+
+    `dims`     : colonnes de `df` qui servent de dimensions
+    `orders`   : {dim: liste ordonnée des valeurs}. Les autres colonnes (numériques) deviennent
+                 des variables ; les combinaisons absentes valent NaN.
+    `var_dims` : {colonne: sous-ensemble de dims} pour une variable qui ne dépend que de
+                 certaines dimensions (ex. `step` ne dépend que de `iteration`). Sa valeur est
+                 répétée sur les lignes du DataFrame : elle doit être identique d'une ligne à l'autre.
     """
-    
-    info_list = {}
-    # empty_dataframe
-    empty_dataframe = {}
-    for i in range(0, 10):
-        empty_dataframe[i] = [0]
-
-    #info recuperation
-    
-    info_loc1 = data[data[data.columns[0]].str.contains('Monitoring')]
-    info_1 = data[info_loc1.index[0]+1 : info_loc1.index[0]+2]
-    info_1 = info_1.squeeze()
-    
-    info_1 = info_1.replace(' =', '_=').replace('  ', ' ')
-    info_1 = info_1.split(' ')
-    info_2 = data[info_loc1.index[0]+2 : info_loc1.index[0]+3]
-    info_2 = info_2.squeeze()
-    info_2 = info_2.replace(' =', '_=').replace('#IO ', ' #IO').replace('  -nan', '-nan').replace('  ', ' ')
-    info_2 = info_2.split(' ')
-    
-    info_loc2 = data[data[data.columns[0]].str.contains('Max allowable dTdt')]
-    if len(info_loc2) != 0 :
-        info_3 = data[info_loc2.index[0] : info_loc2.index[0]+1]
-        info_3 = info_3.squeeze()
-    else :
-        info_3 = 'Max allowable dTdt = 1000.000000 No reheating = 0 Rate Tolerance 0.000000'
-    info_3 = info_3.replace(' =', '_=').replace('  ', ' ')
-    info_3 = info_3.split(' ')
-    
-    info_loc3 = data[data[data.columns[0]].str.contains('AdaptiveTimestep')]
-    if info_loc3.empty:
-        info_4 = DataFrame(empty_dataframe)
-        info_5 = DataFrame(empty_dataframe)
-        info_9 = DataFrame(empty_dataframe)
-    else:
-        info_4 = data[info_loc3.index[0]+1 : info_loc3.index[0]+2]
-        info_4 = info_4.squeeze()
-        info_4 = info_4.replace(' =', '_=').replace('  ', ' ')
-        info_4 = info_4.split(' ')
-        info_5 = data[info_loc3.index[0]+2 : info_loc3.index[0]+3]
-        info_5 = info_5.squeeze()
-        info_5 = info_5.replace(' =', '_=').replace('  ', ' ')
-        info_5 = info_5.split(' ')
-        info_9 = info_loc3.squeeze()
-        info_9 = info_9.split(' ')
-    
-    info_6 = data.iloc[-2]
-    info_6 = info_6.squeeze()
-    info_6 = info_6.split(' ')
-    info_7 = data.iloc[-1]
-    info_7 = info_7.squeeze()
-    info_7 = info_7.split(' ')
-    
-    info_loc4 = data[data[data.columns[0]].str.contains('Move 1 :')]
-    info_8 = data[info_loc4.index[0] : info_loc4.index[0]+11]
-    info_8 = info_8.squeeze()
-    info_8 = info_8.str.split(n=-1, expand=True)
-    info_8.rename(columns={4:"nb_prop", 5:"ratio_prop", 7:"nb_accep", 8:"ratio_accep"},inplace=True)
-    
-    #info association
-    info_list['Thinning'] =int(info_1[5])
-    if int(info_1[8]) == 0:
-        info_list['Gaussian exploration'] = 'no'
-    else:
-        info_list['Gaussian exploration'] = 'yes'
-    
-    if int(info_1[11]) == 0:
-        info_list['Keep complex history'] = 'yes'
-    else:
-        info_list['Keep complex history'] = 'no'
-    
-    if int(info_3[6]) == 0:
-        info_list['allow reheating'] = 'yes'
-    else:
-        info_list['allow reheating'] = 'no'
-        
-    info_list['offset gaussian'] = float(info_2[5])
-    info_list['time gaussian'] = float(info_2[1])
-    info_list['temperature gaussian'] = float(info_2[3])
-        
-    info_list['Max allowable dTdt'] = float(info_3[3])
-    info_list['Rate tolerance'] = float(info_3[9])
-    
-    if int(info_9[1]) == 1 :
-        info_list['Adaptive time step'] = 'no'
-    else:
-        info_list['Adaptive time step'] = 'yes'
-        
-    info_list['Temperature steps diffusion Ap'] = float(info_4[5])
-    info_list['Temperature steps diffusion Other'] = float(info_4[8])
-    info_list['Temperature steps radi dam Ap'] = float(info_5[6])
-    info_list['Temperature steps radi dam Other'] = float(info_5[9])
-    
-    info_list['time burnin'] = float(info_6[0])
-    info_list['time total'] = float(info_7[0])
-
-    info_list['Acceptance time'] = float(info_8.ratio_accep.iloc[0])
-    info_list['Acceptance temperature'] = float(info_8.ratio_accep.iloc[1])
-    
-    if '#' in info_8.ratio_accep.iloc[2]:
-        info_list['Acceptance offset'] = 0
-    else:
-        info_list['Acceptance offset'] = float(info_8.ratio_accep.iloc[2])
-    
-    info_list['Acceptance Birth'] = float(info_8.ratio_accep.iloc[3])
-    info_list['Acceptance Death'] = float(info_8.ratio_accep.iloc[4])
-    
-    info_list['FT resample'] = float(info_2[16])
-    info_list['He resample'] = float(info_2[19])
-    info_list['VR resample'] = float(info_2[22])
-    
-    info_list['Acceptance FT'] = float(info_8.ratio_accep.iloc[5])
-    info_list['Acceptance He'] = float(info_8.ratio_accep.iloc[6])
-    info_list['Acceptance VR'] = float(info_8.ratio_accep.iloc[7])
-    
-    # edit the dict to rend it easely understandable
-    if info_list['Acceptance FT'] == 0 : info_list['FT resample'] = 0
-    if info_list['Acceptance He'] == 0 : info_list['He resample'] = 0
-    if info_list['Acceptance VR'] == 0 : info_list['VR resample'] = 0
-    if info_list['Acceptance offset'] == 0 : info_list['offset gaussian'] = 0
-    
-    # if info_list['FT resample'] == 'no': info_list['Acceptance FT'] = ''
-    # if info_list['He resample'] == 'no': info_list['Acceptance He'] = ''
-    # if info_list['offset gaussian'] == 'no': info_list['Acceptance offset'] = ''
-    # if info_list['VR resample'] == 'no': info_list['Acceptance VR'] = ''
-        
-    return info_list
+    import xarray
+    dims = tuple(dims)
+    var_dims = var_dims or {}
+    pos = {d: df[d].map({v: i for i, v in enumerate(orders[d])}).to_numpy() for d in dims}
+    data_vars = {}
+    for col in df.columns:
+        if col in dims:
+            continue
+        vd = tuple(var_dims.get(col, dims))
+        arr = numpy.full(tuple(len(orders[d]) for d in vd), numpy.nan)
+        arr[tuple(pos[d] for d in vd)] = df[col].to_numpy(dtype=float)
+        data_vars[col] = (vd, arr)
+    return xarray.Dataset(data_vars, coords={d: list(orders[d]) for d in dims})
 
 
-# === CHAIN === # def extract_tT_history(data, data_tT)
-
-def extract_tT_history(data):
-    Chain_loc = data[data[data.columns[0]].str.contains('CHAIN')]
-    Chain = data[Chain_loc.index[0]+1 : Chain_loc.index[1]-1]
-    Chain = Chain.squeeze()
-    Chain_tab = Chain.str.split(n=-1, expand=True)
-    #tqdm_stream.write(' 20%]')
-    Chain_tab.rename(columns={0:"Step",1:"Likelihood",2:"Posterior",3:"nb_point"},inplace=True)
-    Chain_tab = Chain_tab.apply(to_numeric, errors='coerce')
-    #tqdm_stream.write(' 40%]')
-    Chain_tab = Chain_tab.round(2)
-    nb_ech = data.iloc[0,0]#.values
-    #tqdm_stream.write(' 60%]')
-   
-    # HISTOIRE : convertir le format QTQt vers un format utilsable en passant par un array 3D
-    
-    X = range(4) #time, temperature, Z, info iteration
-    Y = range(Chain_tab.shape[1]-4)
-    iteration = range(Chain_tab.shape[0])    
-    data_tT = DataArray(
-        data=numpy.full((len(iteration), len(Y), len(X)), numpy.nan),
-        coords={'X': X, 'Y': Y, 'iteration': iteration},
-        dims=('iteration', 'Y', 'X')
-    )
-    
-    #tqdm_stream.write(' 80%]')
-    data_tT[:,0,3]=Chain_tab.Step
-    data_tT[:,1,3]=Chain_tab.Likelihood
-    data_tT[:,2,3]=Chain_tab.Posterior
-    data_tT[:,3,3]=Chain_tab.nb_point
-
-    #boucle dans les colonnes pour la recuperation
-    i=0
-    j=0
-    if int(nb_ech) > 1:
-        nb_data = 2
-    else:
-        nb_data = 1
-        
-    for column in Chain_tab.columns[4:]:
-        data_tT[:,j,i]=Chain_tab[column]
-        i = i+1
-        if i > nb_data :
-            i = 0
-            j = j+1
-    
-    return data_tT
+# =============================================================================
+# 0. SUMMARY : liste des échantillons + paramètres d'inversion
+#    (pas de to_xarray : ce ne sont pas des tableaux)
+# =============================================================================
+@dataclass(slots=True)
+class SampleRecord:
+    index: int
+    path: str
+    name: str          # même nom que la coordonnée `echantillon` des autres parseurs
 
 
-# === GRID === # extract_grid_history(data)
+class SampleParser:
+    """En-tête du fichier summary : nombre de fichiers, puis une ligne 'chemin : n : m' par fichier.
 
-def extract_grid_history(data):
+    process_file() ne fait que lire ; to_sample_list() enregistre les échantillons dans la
+    SampleList (datatypes) comme le faisait get_samples().
+    """
 
-    # --- Identifier les samples ---
-    first_col = data.iloc[:, 0].astype(str)
-    sample_indices = data[first_col.str.contains('Sample', na=False)].index
-    nb_sample = len(sample_indices)
+    SEPARATOR = " : "
 
-    # --- PASS 1 : récupérer les métadonnées et tailles max ---
-    meta_per_sample = []
-    max_time = 0
-    max_tempe = 0
+    def __init__(self, *, data=None, summary_name="", color_list=None, samples_list=None):
+        self.summary_name = summary_name
+        self.color_list = color_list
+        self.samples_list = samples_list
+        self.records: list[SampleRecord] = []
+        if data is not None:
+            self.process_file(data)
 
-    for index in sample_indices:
-        tab = data.iloc[index + 1].astype(str).str.split(expand=True).to_numpy()[0]
+    def process_file(self, data):
+        nb_file = int(data.iloc[0, 0])
+        paths = data.iloc[1: nb_file + 1, 0].astype(str).str.split(self.SEPARATOR).str[0]
+        self.records = [
+            SampleRecord(i, path, clean_name(path.replace("\\", "/").split("/")[-1]))
+            for i, path in enumerate(paths)
+        ]
 
-        nb_time = int(tab[0])
-        nb_tempe = int(tab[1])
-        time_step = float(tab[2])
-        max_temp_sample = int(tab[3])
+    def to_pandas(self):
+        if not self.records:
+            return None
+        return pandas.DataFrame([asdict(r) for r in self.records])
 
-        meta_per_sample.append((nb_time, nb_tempe, time_step, max_temp_sample))
+    def to_sample_list(self):
+        """Retourne (color_list, samples_list), comme l'ancien get_samples()."""
+        from . import datatypes
+        if self.samples_list is None:
+            self.samples_list = datatypes.SampleList(self.summary_name)
+        else:
+            self.samples_list.summary_name_ = self.summary_name      # évite les ID en double
+        if self.color_list is None:
+            self.color_list = utils.init_color_table()
+        for r in self.records:
+            self.samples_list.add_sample(r.path, r.index, self.color_list)
+        return self.color_list, self.samples_list
 
-        max_time = max(max_time, nb_time)
-        max_tempe = max(max_tempe, nb_tempe)
 
-    # --- Initialisation xarray avec padding ---
-    data_stat = DataArray(
-        data=numpy.full((nb_sample, max_tempe, max_time), numpy.nan),
-        coords={
-            'Sample': range(nb_sample),
-            'Y': range(max_tempe),
-            'X': range(max_time)
-        },
-        dims=('Sample', 'Y', 'X')
-    )
+class InversionInfoParser:
+    """Paramètres d'inversion et taux d'acceptation, lus dans le fichier summary complet."""
 
-    enveloppes = []
-    infos = []
+    MOVE_NAMES = ("time", "temperature", "offset", "Birth", "Death", "FT", "He", "VR")
+    MOVE_RE = re.compile(r"Move\s+(\d+)\s*:\s*Proposed\s+(\d+)\s+(\S+)\s+accepted\s+(\d+)\s+(\S+)")
+    DEFAULT_REHEATING = "Max allowable dTdt = 10 No reheating = 0 Rate Tolerance = 0.0"   # lignes absentes des fichiers récents
+    RESAMPLED = ("FT", "He", "VR")
 
-    # --- PASS 2 : traitement des données ---
-    for n, (index, meta) in enumerate(zip(sample_indices, meta_per_sample)):
+    def __init__(self, *, data=None):
+        self.info: dict = {}
+        if data is not None:
+            self.process_file(data)
 
-        nb_time, nb_tempe, time_step, max_temp_sample = meta
+    def process_file(self, data):
+        lines = _text_lines(data).tolist()
+        self.info = {}
+        for section in (self._parse_monitoring, self._parse_reheating, self._parse_adaptive_timestep,
+                        self._parse_acceptance, self._parse_timing):
+            self.info.update(section(lines))
+        self._apply_statistical_rules()
 
-        # --- enveloppe pour ce sample ---
-        enveloppe = {
-            'Y_068_min': numpy.empty(nb_time),
-            'Y_068_max': numpy.empty(nb_time),
-            'Y_096_min': numpy.empty(nb_time),
-            'Y_096_max': numpy.empty(nb_time),
-            'Y_100_min': numpy.empty(nb_time),
-            'Y_100_max': numpy.empty(nb_time)
+    # ---------- sections ----------
+    def _parse_monitoring(self, lines):
+        i = utils.find_line(lines, 'Monitoring')
+        run, sig = lines[i + 1], lines[i + 2]
+        return {
+            'Thinning': int(utils.value_after(run, 'Thinning')),
+            'Gaussian exploration': utils.yes_no(utils.value_after(run, 'Gaussian Proposal') != 0),
+            'Keep complex history': utils.yes_no(utils.value_after(run, 'Reject Complex') == 0),
+            'time gaussian': utils.value_after(sig, 'Sigtime'),
+            'temperature gaussian': utils.value_after(sig, 'Sigtemp'),
+            'offset gaussian': utils.value_after(sig, 'Sigoffset'),
+            'FT resample': utils.value_after(sig, 'FTscale (Resampling)'),
+            'He resample': utils.value_after(sig, 'MHescale (Resampling)'),
+            'VR resample': utils.value_after(sig, 'VRscale (Resampling)'),
         }
 
-        info = {
-                "nb_time": nb_time,
-                "nb_tempe": nb_tempe,
-                "time_step": time_step,
-                "max_tempe": max_temp_sample
-                }
+    def _parse_reheating(self, lines):
+        i = utils.find_line(lines, 'Max allowable dTdt', required=False)
+        line = lines[i] if i is not None else self.DEFAULT_REHEATING
+        return {
+            'Max allowable dTdt': utils.value_after(line, 'Max allowable dTdt'),
+            'allow reheating': utils.yes_no(utils.value_after(line, 'No reheating') == 0),
+            'Rate tolerance': utils.value_after(line, 'Rate Tolerance'),
+        }
 
-        # --- lecture bloc ---
-        block = data.iloc[index + 2:index + 2 + nb_time]
+    def _parse_adaptive_timestep(self, lines):
+        i = utils.find_line(lines, 'AdaptiveTimestep', required=False)
+        if i is None:
+            return {'Adaptive time step': 'no',
+                    'Temperature steps diffusion Ap': 0.0, 'Temperature steps diffusion Other': 0.0,
+                    'Temperature steps radi dam Ap': 0.0, 'Temperature steps radi dam Other': 0.0}
+        diff, radi = lines[i + 1], lines[i + 2]
+        return {
+            'Adaptive time step': utils.yes_no(utils.value_after(lines[i], 'AdaptiveTimestep') == 1),
+            'Temperature steps diffusion Ap': utils.value_after(diff, 'apatite'),
+            'Temperature steps diffusion Other': utils.value_after(diff, 'zircon/other'),
+            'Temperature steps radi dam Ap': utils.value_after(radi, 'apatite'),
+            # le libellé est tronqué ('zircon/') dans le fichier
+            'Temperature steps radi dam Other': utils.value_after(radi, 'zircon/'),
+        }
 
-        block = (
-            block.iloc[:, 0]
-            .astype(str)
-            .str.split(expand=True)
-        )
+    def _parse_acceptance(self, lines):
+        """Taux d'acceptation de chaque 'Move n'. Valeur illisible (-1.#IND00, nan) -> 0."""
+        ratios = {}
+        for line in lines:
+            m = self.MOVE_RE.search(line)
+            if m:
+                n, ratio = int(m.group(1)), m.group(5)
+                ratios[n] = 0.0 if '#' in ratio or 'nan' in ratio.lower() else float(ratio)
+        missing = [n for n in range(1, len(self.MOVE_NAMES) + 1) if n not in ratios]
+        if missing:
+            raise ValueError(f"Moves introuvables : {missing}")
+        return {f'Acceptance {name}': ratios[n] for n, name in enumerate(self.MOVE_NAMES, start=1)}
 
-        num_path = block.iloc[:, -1].astype(int)
-        values = block.iloc[:, :-1].astype(int)
+    def _parse_timing(self, lines):
+        """Durée du burn-in et durée totale (secondes), ex. ' 5787.921000 seconds for burn'. NaN si absente."""
+        out = {}
+        for key, label in (('time burn', 'seconds for burn'), ('time total', 'seconds for total')):
+            i = utils.find_line(lines, label, required=False)
+            out[key] = utils.value_before(lines[i], label) if i is not None else numpy.nan
+        return out
 
-        # normalisation
-        values = values.div(num_path, axis=0)
+    def _apply_statistical_rules(self):
+        """Un paramètre de rééchantillonnage n'a de sens que si le move correspondant a été accepté."""
+        info = self.info
+        for key in self.RESAMPLED:
+            if info[f'{key} resample'] == 0:
+                info[f'Acceptance {key}'] = 0
+            if info[f'Acceptance {key}'] == 0:
+                info[f'{key} resample'] = 0
+        if info['Acceptance offset'] == 0:
+            info['offset gaussian'] = 0
 
-        # orientation correcte
-        values = values.T
+    # ---------- sorties ----------
+    def to_dict(self):
+        return dict(self.info) if self.info else None
 
-        # --- calcul enveloppe ---
-        for m, col in enumerate(values.columns):
-            v = values[col]
-            enveloppe['Y_068_min'][m], enveloppe['Y_068_max'][m] = utils.find_envelop(v, 0.6827)
-            enveloppe['Y_096_min'][m], enveloppe['Y_096_max'][m] = utils.find_envelop(v, 0.9545)
-            enveloppe['Y_100_min'][m], enveloppe['Y_100_max'][m] = utils.find_envelop(v, 0.9973)
+    def to_pandas(self):
+        """DataFrame d'une seule ligne (une colonne par paramètre)."""
+        if not self.info:
+            return None
+        return pandas.DataFrame([self.info])
 
-        # correction température
-        for key in enveloppe:
-            enveloppe[key] -= max_temp_sample
 
-        # stockage enveloppe + info
-        enveloppes.append(enveloppe)
-        infos.append(info)
+# =============================================================================
+# 1. He AGES
+# =============================================================================
+@dataclass(slots=True)
+class HeRecord:
+    echantillon: str
+    model: str            # "max_like" | "max_post" | "expected"
+    expect: int           # 1 ou 2 (utile seulement pour "expected")
+    radius: float
+    pred_age: float
+    obs_age: float
+    obs_age_error: float
+    tc: float
+    crystal_type: float   # indicateur 0/1 du fichier (pas un numéro de cristal)
+    eu: float
+    ft: float
+    cor_pred_age: float
+    u: float
+    th: float
+    sm: float
 
-        # --- stockage données ---
-        values *= 100
-        data_stat[n, :nb_tempe, :nb_time] = values.to_numpy()
 
-    return data_stat, enveloppes, infos
+class HeAgeParser:
+    """Machine à états : chaque ligne filtrée met à jour l'état ou produit un record."""
 
-# === CONSTRAIN === # def extract_constrain(data)
+    FILTER_PATTERN = "Max Like|Max Post|EXPECTED|File Name|He =|HeR"
 
-def extract_constrain(data):
-    col = data.columns[0]
+    # Champs d'une ligne HeR repérés par mot-clé (insensible à l'ordre, aux espaces dans
+    # le nom et aux champs manquants -> NaN).
+    _NUM = r"(\S+)"
+    FIELD_RE = {
+        "radius":        re.compile(r"^HeR = " + _NUM),
+        "pred_age":      re.compile(r"Pred Age = " + _NUM),
+        "obs_age":       re.compile(r"Obs Age = " + _NUM),
+        "obs_age_error": re.compile(r"\bError = " + _NUM),
+        "tc":            re.compile(r"HeClosureTime " + _NUM),
+        "crystal_type":  re.compile(r"HeClosureTime \S+ " + _NUM),
+        "eu":            re.compile(r"\beU = " + _NUM),
+        "ft":            re.compile(r"\bFt = " + _NUM),
+        "cor_pred_age":  re.compile(r"CorrAge = " + _NUM),
+        "u":             re.compile(r"\bU = " + _NUM),
+        "th":            re.compile(r"\bTh = " + _NUM),
+        "sm":            re.compile(r"\bSm = " + _NUM),
+    }
 
-    # =========================
-    # CONTRAINTES PRINCIPALES
-    # =========================
-    constrain_loc = data[data[col].str.contains('Setting tt points 1 =', na=False)]
+    def __init__(self, *, data=None):
+        self.mem_type = ""
+        self.mem_expected = 1
+        self.expected_flag = False
+        self.nom = ""
+        self.skip_sample = False
+        self.records: list[HeRecord] = []
+        if data is not None:
+            self.process_file(data)
 
-    if constrain_loc.empty:
-        constrain_tab = DataFrame(columns=["Time", "dTime", "Temp", "dTemp", "?"])
-    else:
-        test = constrain_loc.iloc[0, 0]
-        constrain_nb = int(test.split()[5])
+    def process_file(self, data):
+        lines, positions = _scan(data, self.FILTER_PATTERN)
+        for i in positions:
+            self.feed(lines[i])
 
-        raw_constrain = data.iloc[
-            constrain_loc.index[0] + 1 :
-            constrain_loc.index[0] + 1 + constrain_nb
-        ].squeeze() 
-        
-        if isinstance(raw_constrain, str):
-            parts = raw_constrain.split()
-            constrain_tab = DataFrame(
-                [parts],
-                columns=["Time", "dTime", "Temp", "dTemp", "?"]
-            )
-        else:
-            constrain_tab = (
-                raw_constrain
-                .str.split(' ', expand=True)
-                #.iloc[:, :5]
-            )
-            constrain_tab.columns = ["Time", "dTime", "Temp", "dTemp", "?"]
+    def feed(self, text: str):
+        text = text.strip()
+        model = _model_of(text)
+        if model is not None:
+            self.mem_type = model
+            self.expected_flag = model == "expected"
+            if self.expected_flag:
+                self.mem_expected = 0
+        elif text.startswith("File Name ="):
+            self._on_filename(text)
+        elif text.startswith("HeR ="):
+            self._on_crystal(text)
+        elif text.startswith("He ="):          # exclut 'NFT = ... NHe = 0'
+            self._on_he_count(text)
 
-    # =========================
-    # SAMPLE CONSTRAINTS Not usable by now
-    # =========================
-    # sample_constrain_tab = data[data[col].str.contains('Setting tt points', na=False) &
-    #                            ~data[col].str.contains('Setting tt points = 1', na=False)].squeeze()
-    
-    sample_constrain_tab = data[data[col].str.contains('an impossible charatere suit', na=False)]
-    
-    
-    if isinstance(sample_constrain_tab, Series):
-        sample_constrain_tab = sample_constrain_tab.to_frame().T
+    def _on_filename(self, text):
+        if self.expected_flag:
+            self.mem_expected = self.mem_expected % 2 + 1      # 1, 2, 1, 2...
+        self.nom = clean_name(text.split("/")[-1])
+        self.skip_sample = False
 
-    sample_constrain_list = []
-    for _, row in sample_constrain_tab.iterrows():
-        test = row.iloc[0]
+    def _on_he_count(self, text):
         try:
-            constrain_nb = int(test.split()[5])
+            val = int(text.split()[2])
         except (IndexError, ValueError):
-            continue
+            return
+        if val == 0:                 # échantillon sans cristal : ignoré
+            self.skip_sample = True
 
-        tempo_data = data.iloc[
-            constrain_loc.index[0] + 1 + 1 : #ignorer the first row that is the explo box
-            constrain_loc.index[0] + 1 + constrain_nb
-        ].squeeze()
+    def _on_crystal(self, text):
+        if self.skip_sample:
+            return
+        self.records.append(HeRecord(
+            echantillon=self.nom,
+            model=self.mem_type,
+            expect=self.mem_expected,
+            **{name: grab(rx, text) for name, rx in self.FIELD_RE.items()},
+        ))
 
-        if isinstance(tempo_data, str):
-            parts = tempo_data.split()
-            df = DataFrame(
-                [parts],
-                columns=["Time", "dTime", "Temp", "dTemp", "?"]
-            )
-        else:
-            df = (
-                tempo_data
-                .str.split(' ', expand=True)
-                #.iloc[:, :4]
-            )
-            df.columns = ["Time", "dTime", "Temp", "dTemp", "?"]
+    def to_pandas(self, keep_expected: int = 1):
+        if not self.records:
+            return None
+        df = pandas.DataFrame([asdict(r) for r in self.records])
+        # EXPECTED : on ne garde que le n°1 (comme avant)
+        df = df[(df["model"] != "expected") | (df["expect"] == keep_expected)]
+        if df.empty:
+            return None
+        df = df.drop(columns="expect")
+        # numéro de cristal = ordre d'apparition dans l'échantillon
+        df["crystal_nb"] = df.groupby(["model", "echantillon"], sort=False).cumcount()
+        df["pred_age_error"] = df.obs_age_error / df.obs_age * df.pred_age
+        return df
 
-        sample_constrain_list.append(df)
-
-    if sample_constrain_list:
-        sample_constrain_tab = concat(sample_constrain_list, ignore_index=True)
-    else:
-        sample_constrain_tab = DataFrame(columns=["Time", "dTime", "Temp", "dTemp", "?"])
-
-    # =========================
-    # CONCAT LOGIQUE
-    # =========================
-    def to_records(df, label_first=None, label_other=None):
-        records = []
-        for i, row in enumerate(df.itertuples(index=False)):
-            records.append([
-                row.Time,
-                row.dTime,
-                row.Temp,
-                row.dTemp,
-                label_first if i == 0 else label_other
-            ])
-        return records
-
-    all_rows = []
-    if not constrain_tab.empty:
-        all_rows += to_records(
-            constrain_tab,
-            label_first="explo_box",
-            label_other="external_contraint"
+    def to_xarray(self, keep_expected: int = 1):
+        df = self.to_pandas(keep_expected)
+        if df is None:
+            return None
+        return _dense_dataset(
+            df, ("model", "echantillon", "crystal_nb"),
+            {"model": _model_order(df["model"]),
+             "echantillon": _first_seen(df["echantillon"]),
+             "crystal_nb": list(range(int(df["crystal_nb"].max()) + 1))},
         )
 
-    if not sample_constrain_tab.empty:
-        all_rows += to_records(
-            sample_constrain_tab,
-            label_first="sample_contraint",
-            label_other="sample_contraint"
+
+# =============================================================================
+# 2. FT AGES
+# =============================================================================
+@dataclass(slots=True)
+class FTAgeRecord:
+    echantillon: str
+    model: str
+    expect: int
+    pred_age: float
+    obs_age: float
+    obs_age_error: float
+    pred_mtl: float
+    obs_mtl: float
+    pred_sd: float
+    obs_sd: float
+    pred_kin: float
+    obs_kin: float
+    obs_kin_error: float
+
+
+class FTAgeParser:
+    """Machine à états. La cinétique (pred/obs kin) est lue 4 lignes sous la ligne 'FT age'."""
+
+    FILTER_PATTERN = "Max Like|Max Post|EXPECTED|File Name|FT age"
+    RE_AGES = re.compile(r"FT age = (\S+) (\S+)")          # Pred FT age / Pred AFT age
+    RE_MTL = re.compile(r"MTL = (\S+) (\S+)")
+    RE_SD = re.compile(r"SD = (\S+) (\S+)")
+    RE_ERROR = re.compile(r"\bError (\S+)")
+    KIN_LINE_OFFSET = 4          # la ligne cinétique est 4 lignes sous 'FT age ='
+    KIN_COLS = (11, 12, 13)      # pred_kin, obs_kin, obs_kin_error dans cette ligne
+
+    def __init__(self, *, data=None):
+        self.mem_type = ""
+        self.mem_expected = 1
+        self.expected_flag = False
+        self.nom = ""
+        self.lines: list[str] = []
+        self.records: list[FTAgeRecord] = []
+        if data is not None:
+            self.process_file(data)
+
+    def process_file(self, data):
+        self.lines, positions = _scan(data, self.FILTER_PATTERN)
+        for i in positions:
+            self.feed(self.lines[i], i)
+
+    def feed(self, text: str, idx: int):
+        text = text.strip()
+        model = _model_of(text)
+        if model is not None:
+            self.mem_type = model
+            self.expected_flag = model == "expected"
+            if self.expected_flag:
+                self.mem_expected = 0
+        elif text.startswith("File Name ="):
+            if self.expected_flag:
+                self.mem_expected = self.mem_expected % 2 + 1
+            self.nom = clean_name(text.split("/")[-1])
+        elif "FT age =" in text:
+            self._on_ages(text, idx)
+
+    def _on_ages(self, text, idx):
+        m = self.RE_AGES.search(text)
+        if m is None:
+            return
+        pred_age = to_float(m.group(1))
+        if numpy.isnan(pred_age) or pred_age == -1:        # pas de données FT pour cet échantillon
+            return
+
+        kin_idx = idx + self.KIN_LINE_OFFSET
+        kin = self.lines[kin_idx].split() if kin_idx < len(self.lines) else []
+        pred_kin, obs_kin, obs_kin_error = (
+            to_float(kin[c]) if c < len(kin) else numpy.nan for c in self.KIN_COLS
+        )
+        self.records.append(FTAgeRecord(
+            echantillon=self.nom, model=self.mem_type, expect=self.mem_expected,
+            pred_age=pred_age,
+            obs_age=to_float(m.group(2)),
+            obs_age_error=grab(self.RE_ERROR, text, default=0.0),   # '-1.#IND00' -> 0 (comme avant)
+            pred_mtl=grab(self.RE_MTL, text, 1), obs_mtl=grab(self.RE_MTL, text, 2),
+            pred_sd=grab(self.RE_SD, text, 1), obs_sd=grab(self.RE_SD, text, 2),
+            pred_kin=pred_kin, obs_kin=obs_kin, obs_kin_error=obs_kin_error,
+        ))
+
+    def to_pandas(self, keep_expected: int = 1):
+        if not self.records:
+            return None
+        df = pandas.DataFrame([asdict(r) for r in self.records])
+        df = df[(df["model"] != "expected") | (df["expect"] == keep_expected)]
+        if df.empty:
+            return None
+        df = df.drop(columns="expect")
+        df = _drop_duplicates(df, ["model", "echantillon"], "FTAgeParser")
+        df["pred_age_error"] = df.obs_age_error / df.obs_age * df.pred_age
+        df["pred_kin_error"] = df.obs_kin_error / df.obs_kin * df.pred_kin
+        return df
+
+    def to_xarray(self, keep_expected: int = 1):
+        df = self.to_pandas(keep_expected)
+        if df is None:
+            return None
+        return _dense_dataset(
+            df, ("model", "echantillon"),
+            {"model": _model_order(df["model"]), "echantillon": _first_seen(df["echantillon"])},
         )
 
-    # =========================
-    # DATAARRAY FINAL
-    # =========================
-    if not all_rows:
-        X = range(5)
-        Y = range(1)
-        data_constrain = DataArray(
-            data=numpy.full((len(Y), len(X)), numpy.nan, dtype=object),
-            coords={'data': X, 'constrain_n': Y},
-            dims=('constrain_n', 'data')
-        )
-    else:
-        X = range(5)
-        Y = range(len(all_rows))
-        data_constrain = DataArray(
-            data=numpy.full((len(Y), len(X)), numpy.nan, dtype=object),
-            coords={'data': X, 'constrain_n': Y},
-            dims=('constrain_n', 'data')
-        )
-        data_constrain[:, :] = all_rows
 
-    return data_constrain
-
-
-# === PREDICTED t(T) === # def extract_tT_pred_vertical(data, sample_list):
-
-def extract_tT_pred_samples(data, sample_list):
-
-    col = data.columns[0]
-
-    # =========================
-    # FILTRAGE
-    # =========================
-    mask = data[col].str.contains(
-        'Max Like|Max Post|EXPECTED|Sample ID|MODE',
-        na=False
-    )
-
-    df = data.loc[mask].copy().reset_index(drop=False)
-
-    nb_ech = int(data.iloc[0, 0])
-
-    # =========================
-    # DETECT MAX POINT
-    # =========================
-    max_point = 0
-    mem_type = ""
-    mode = False
-
-    for _, row in df.iterrows():
-
-        text = str(row[col])
-        idx = row["index"]
-
-        if 'Max Like' in text:
-            mem_type = "Max Like"
-
-        elif 'Max Post' in text:
-            mem_type = "Max Post"
-
-        elif 'EXPECTED' in text:
-            mem_type = "EXPECTED"
-
-        elif 'MODE' in text:
-            mode = "END" not in text
-
-        elif 'Sample ID' in text:
-
-            if 'Sample ID =' not in text:
-
-                if mem_type != "EXPECTED":
-                    nb_constrain = int(data.iloc[idx + 1, 0])
-                    nb_point = int(data.iloc[idx + 2 + nb_constrain, 0]) + 1
-
-                    max_point = max(max_point, nb_point)
-
-            else:
-
-                if not mode:
-
-                    nb_point = int(str(data.iloc[idx + 1, 0]).split()[0])
-                    max_point = max(max_point, nb_point)
-
-    # =========================
-    # XARRAY INIT
-    # =========================
-    X = range(3)
-    Y = range(max_point)
-    Chemin = range(nb_ech * 6) # 6x for Max like, Max Post, Max Mode, Expected, env inf, env sup
-
-    data_Chemin = DataArray(
-        data=numpy.full((len(Chemin), len(Y), len(X)), numpy.nan, dtype=object),
-        coords={'X': X, 'Y': Y, 'Chemin': Chemin},
-        dims=('Chemin', 'Y', 'X')
-    )
-
-    # =========================
-    # FILL LOGIC
-    # =========================
-    mem_type = ""
-    mode = False
-    n = 0
-
-    for _, row in df.iterrows():
-
-        text = str(row[col])
-        idx = row["index"]
-
-        if 'Max Like' in text:
-            mem_type = "Max Like"
-
-        elif 'Max Post' in text:
-            mem_type = "Max Post"
-
-        elif 'EXPECTED' in text:
-            mem_type = "EXPECTED"
-
-        elif 'MODE' in text:
-            mode = "END" not in text
-
-        elif 'Sample ID' in text:
-
-            # =========================
-            # CASE STANDARD (Like/Post)
-            # =========================
-            if 'Sample ID =' not in text:
-
-                if mem_type != "EXPECTED":
-
-                    data_tempo = text.split()
-                    sample_ID = int(data_tempo[2])
-
-                    nb_constrain = int(data.iloc[idx + 1, 0])
-                    nb_point = int(data.iloc[idx + 2 + nb_constrain, 0]) + 1
-
-                    start = idx + 3
-
-                    block = data.iloc[start:start + nb_point, 0]
-                    block = block.str.split(expand=True)
-                    if len(block.columns)> 2 :
-                        block.columns = ["Time", "Temp", "Gradient", "?"]
-                    else :
-                        block.columns = ["Time", "Temp"]
-                        
-                    sample = sample_list.get_sample_by_id(sample_ID)
-                        
-                    data_Chemin[n, 0, 2] = sample
-                    data_Chemin[n, 1, 2] = mem_type
-
-                    data_Chemin[n, :nb_point, 0] = block["Time"]
-                    data_Chemin[n, :nb_point, 1] = block["Temp"]
-
-                    data_Chemin[n, nb_point:, 0] = numpy.nan
-                    data_Chemin[n, nb_point:, 1] = numpy.nan
-
-                    n += 1
-
-            # =========================
-            # EXPECTED CASE
-            # =========================
-            else:
-
-                if not mode:
-
-                    data_tempo = text.split()
-                    sample_ID = int(data_tempo[3])
-
-                    nb_point = int(str(data.iloc[idx + 1, 0]).split()[0])
-                    start = idx + 2
-
-                    block = data.iloc[start:start + nb_point, 0]
-                    block = block.str.split(expand=True)
-                    
-                    # garder uniquement les colonnes utiles
-                    block = block.iloc[:, :5].copy()
-                    block.columns = [
-                        "Time", "T_Expected", "T_Mode",
-                        "T_env_sup", "T_env_inf"
-                    ]
-                    
-                    sample = sample_list.get_sample_by_id(sample_ID)
-                    block['Time'] = to_numeric(block['Time'])
-                    sample.max_time_ = block['Time'].max()
-
-                    data_Chemin[n, 0, 2] = sample
-                    data_Chemin[n, 1, 2] = "EXPECTED"
-                    data_Chemin[n, :nb_point, 0] = block["Time"]
-                    data_Chemin[n, :nb_point, 1] = block["T_Expected"]
-                    data_Chemin[n, nb_point:, 0] = numpy.nan
-                    data_Chemin[n, nb_point:, 1] = numpy.nan
-                    
-                    n += 1
-                    
-                    data_Chemin[n, 0, 2] = sample
-                    data_Chemin[n, 1, 2] = "Max Mode"
-                    data_Chemin[n, :nb_point, 0] = block["Time"]
-                    data_Chemin[n, :nb_point, 1] = block["T_Mode"]
-                    data_Chemin[n, nb_point:, 0] = numpy.nan
-                    data_Chemin[n, nb_point:, 1] = numpy.nan
-                    
-                    n += 1
-                    
-                    data_Chemin[n, 0, 2] = sample
-                    data_Chemin[n, 1, 2] = "Envelope sup."
-                    data_Chemin[n, :nb_point, 0] = block["Time"]
-                    data_Chemin[n, :nb_point, 1] = block["T_env_sup"]
-                    data_Chemin[n, nb_point:, 0] = numpy.nan
-                    data_Chemin[n, nb_point:, 1] = numpy.nan
-                    
-                    n += 1
-                    
-                    data_Chemin[n, 0, 2] = sample
-                    data_Chemin[n, 1, 2] = "Envelope inf."
-                    data_Chemin[n, :nb_point, 0] = block["Time"]
-                    data_Chemin[n, :nb_point, 1] = block["T_env_inf"]
-                    data_Chemin[n, nb_point:, 0] = numpy.nan
-                    data_Chemin[n, nb_point:, 1] = numpy.nan
-                    
-                    n += 1
-
-    return data_Chemin
-
-# === He AGES === # def extract_He_Ages(data, data_He_Maxlike, data_He_MaxPost, data_He_Expect):
-
-def extract_He_Ages(data):
-
-    col = data.columns[0]
-
-    # --- Filtrage ---
-    mask = data[col].str.contains(
-        'Max Like|Max Post|EXPECTED|File Name|He =|HeR',
-        na=False
-    )
-
-    df = data.loc[mask].copy().reset_index(drop=False)
-
-    nb_ech = int(data.iloc[0, 0])
-
-    results = []
-
-    # mémoire
-    mem_type = ""
-    mem_expected = 1
-    Expected = False
-    nom_ech = ""
-    nb_He = 0
-
-    last_valid_idx = None  # remplace "mem"
-
-    # =========================
-    # PARSING
-    # =========================
-    for _, row in df.iterrows():
-
-        text = str(row[col])
-        idx = row["index"]
-
-        # --- TYPE ---
-        if 'Max Like' in text:
-            mem_type = text
-            continue
-
-        elif 'Max Post' in text:
-            mem_type = text
-            continue
-
-        elif 'EXPECTED' in text:
-            mem_type = text
-            Expected = True
-            mem_expected = 0
-            continue
-
-        # --- FILE NAME ---
-        elif 'File Name =' in text:
-
-            if Expected:
-                mem_expected += 1
-                if mem_expected > 2:
-                    mem_expected = 1
-
-            parts = text.split('/')
-            nom_ech = parts[-1]
-            
-            #clean file name to avoid bug after during filter:
-            nom_ech = utils.clean_name(nom_ech)
-
-            results.append(f"{nom_ech} t {mem_type} {mem_expected}")
-            continue
-
-        # --- HeR ---
-        elif 'HeR =' in text:
-
-            new_text = text.replace("HeR =", f"He_{nom_ech}")
-            new_text = new_text.replace("Pred Age", f"{mem_type} {mem_expected}")
-
-            results.append(new_text)
-            continue
-
-        # --- He ---
-        elif 'NFT =' in text:
-            continue
-
-        elif 'He =' in text:
-
-            parts = text.split()
-
-            try:
-                val = int(parts[2])
-                
-            except:
-                continue
-
-            if val == 0:
-                # supprimer la ligne précédente (équivalent mem)
-                if last_valid_idx is not None and len(results) > 0:
-                    results.pop()
-                continue
-            else:
-                nb_He = max(nb_He, val)
-                continue
-
-        
-
-        # --- fallback ---
-        last_valid_idx = idx
-
-    # =========================
-    # CONSTRUCTION DF
-    # =========================
-    if nb_He == 0:
-        return '', '', ''
-
-    He_Age = (
-        Series(results)
-        .str.replace("Max ", "Max-")
-        .str.split(expand=True)
-    )
-    
-    He_Age.rename(columns={
-        0: "Nom",
-        1: "Rs",
-        2: "type",
-        3: "type_bis",
-        5: "Pred_ages",
-        9: "Obs_age",
-        12: "Error",
-        18: "Tc",
-        19: "Crystal",
-        22: "eU",
-        25: "Ft",
-        28: "Cor_Pred_age"
-    }, inplace=True)    
-    
-    # =========================
-    # DIMENSIONS
-    # =========================
-    nb_ech = He_Age[
-        He_Age.Rs.str.contains('t', na=False) &
-        He_Age.type.str.contains('Max-Like', na=False)
-    ].shape[0]
-    
-    X = range(10)    
-    
-    if nb_He == 1:
-        Y = range(nb_He + 1)
-    else:
-        Y = range(nb_He)
-
-    echantillon = range(nb_ech)
-
-    def init_array():
-        return DataArray(
-            data=numpy.full((len(echantillon), len(Y), len(X)), numpy.nan, dtype=object),
-            coords={'X': X, 'Y': Y, 'echantillon': echantillon},
-            dims=('echantillon', 'Y', 'X')
-        )
-
-    data_He_Maxlike = init_array()
-    data_He_MaxPost = init_array()
-    data_He_Expect = init_array()
-
-    # =========================
-    # INITIALISATION NOMS
-    # =========================
-    like = He_Age[
-        He_Age.Rs.str.contains('t', na=False) &
-        He_Age.type.str.contains('Max-Like', na=False)
-    ]
-
-    post = He_Age[
-        He_Age.Rs.str.contains('t', na=False) &
-        He_Age.type.str.contains('Max-Post', na=False)
-    ]
-
-    expect = He_Age[
-        He_Age.Rs.str.contains('t', na=False) &
-        He_Age.type.str.contains('EXPECTED', na=False) &
-        He_Age.type_bis.astype(str).str.contains('1', na=False)
-    ]
-
-    data_He_Maxlike[:, 0, 8] = like.Nom.values
-    data_He_Maxlike[:, 1, 8] = like.type.values
-
-    data_He_MaxPost[:, 0, 8] = post.Nom.values
-    data_He_MaxPost[:, 1, 8] = post.type.values
-
-    data_He_Expect[:, 0, 8] = expect.Nom.values
-    data_He_Expect[:, 1, 8] = expect.type.values
-
-    # =========================
-    # REMPLISSAGE VIA UTIL
-    # =========================
-    for n in echantillon:
-
-        ech = data_He_Maxlike[n, 0, 8].values
-
-        utils.get_He(n, ech, nb_He, data_He_Maxlike, He_Age, 'Max-Like')
-        utils.get_He(n, ech, nb_He, data_He_MaxPost, He_Age, 'Max-Post')
-        utils.get_He(n, ech, nb_He, data_He_Expect, He_Age, 'EXPECTED')
-
-    # =========================
-    # CALCUL ERREURS
-    # =========================
-    for n in echantillon:
-
-        data_He_Maxlike[n,:,1] = (
-            data_He_Maxlike[n,:,3].astype(float) /
-            data_He_Maxlike[n,:,2].astype(float) *
-            data_He_Maxlike[n,:,0].astype(float)
-        )
-
-        data_He_MaxPost[n,:,1] = (
-            data_He_MaxPost[n,:,3].astype(float) /
-            data_He_MaxPost[n,:,2].astype(float) *
-            data_He_MaxPost[n,:,0].astype(float)
-        )
-
-        data_He_Expect[n,:,1] = (
-            data_He_Expect[n,:,3].astype(float) /
-            data_He_Expect[n,:,2].astype(float) *
-            data_He_Expect[n,:,0].astype(float)
-        )
-
-    return data_He_Maxlike, data_He_MaxPost, data_He_Expect
-
-# === FT AGES === # def extract_He_Ages(data, data_He_Maxlike, data_He_MaxPost, data_He_Expect)
-
-def extract_FT_Ages(data):
-
-    col = data.columns[0]
-
-    # =========================
-    # FILTRAGE + INDEX SAFE
-    # =========================
-    mask = data[col].str.contains(
-        'Max Like|Max Post|EXPECTED|File Name|Pred FT age',
-        na=False
-    )
-
-    df = data.loc[mask].copy().reset_index(drop=False)
-
-    # =========================
-    # PARSING (STATE MACHINE)
-    # =========================
-    mem_type = ""
-    mem_nom = ""
-    mem_expected = 0
-    expected_flag = False
-
-    rows_out = []
-
-    for _, row in df.iterrows():
-
-        text = str(row[col])
-        idx = row["index"]
-
-        # -------- TYPE --------
-        if 'Max Like' in text:
-            mem_type = "Max_Like"
-            continue
-
-        elif 'Max Post' in text:
-            mem_type = "Max_Post"
-            continue
-
-        elif 'EXPECTED' in text:
-            mem_type = "EXPECTED"
-            expected_flag = True
-            continue
-
-        # -------- FILE NAME --------
-        elif 'File Name =' in text:
-
-            if expected_flag:
-                mem_expected += 1
-                if mem_expected > 2:
-                    mem_expected = 1
-
-            name = text.split('/')[-1]
-            name = utils.clean_name(name)
-            mem_nom = name
-
-            continue
-
-        # -------- MAIN DATA --------
-        elif 'Pred FT age =' in text:
-
-            parts = text.split()
-
-            # sécurité parsing
-            try:
-                if float(parts[5]) == -1:
-                    continue
-            except:
-                continue
-
-            # ⚠️ récupération robuste
-            tempo = str(data.iloc[idx + 4, 0])
-
-            new_line = text.replace(
-                "Pred FT",
-                f"{mem_nom} {mem_type} {mem_expected}"
-            )
-
-            full_line = f"{new_line} {tempo}"
-
-            rows_out.append(full_line)
-
-    # =========================
-    # PAS DE DATA
-    # =========================
-    if not rows_out:
-        return '', '', ''
-
-    # =========================
-    # TABLE
-    # =========================
-    FT_Age_tab = (
-        Series(rows_out)
-        .str.split(expand=True)
-    )
-
-    FT_Age_tab = FT_Age_tab.rename(columns={
-        0: "nom",
-        1: "type",
-        2: "expect",
-        5: "Pred_ages",
-        6: "Obs_ages",
-        20: "Obs_ages_error",
-        39: "Pred_kin",
-        40: "Obs_kin",
-        41: "Obs_kin_error"
-    })
-    
-    FT_Age_tab["Obs_ages_error"] = FT_Age_tab["Obs_ages_error"].replace("-1.#IND00", "0")
-
-    
-    # =========================
-    # NB
-    # =========================
-    nb_FT = FT_Age_tab[FT_Age_tab.type.str.contains('Max_Like')].shape[0]
-
-    # =========================
-    # XARRAY INIT (INCHANGÉ)
-    # =========================
-    X = range(10)
-    Y = range(1)
-    echantillon = range(nb_FT)
-
-    def make_array():
-        return DataArray(
-            data=numpy.full((len(echantillon), len(Y), len(X)), numpy.nan, dtype=object),
-            coords={'X': X, 'Y': Y, 'echantillon': echantillon},
-            dims=('echantillon', 'Y', 'X')
-        )
-
-    data_FT_like = make_array()
-    data_FT_post = make_array()
-    data_FT_expect = make_array()
-
-    # =========================
-    # FILL FUNCTION
-    # =========================
-    def fill(arr, df):
-        arr[:, 0, 0] = df.Pred_ages
-        arr[:, 0, 1] = df.Obs_ages
-        arr[:, 0, 2] = df.Obs_ages_error
-        arr[:, 0, 4] = df.nom
-        arr[:, 0, 5] = df.type
-        arr[:, 0, 6] = df.Pred_kin
-        arr[:, 0, 8] = df.Obs_kin
-        arr[:, 0, 9] = df.Obs_kin_error
-
-    # =========================
-    # SPLIT DATA
-    # =========================
-    df_like = FT_Age_tab[FT_Age_tab.type.str.contains('Max_Like')]
-    df_post = FT_Age_tab[FT_Age_tab.type.str.contains('Max_Post')]
-    df_expect = FT_Age_tab[
-        (FT_Age_tab.type.str.contains('EXPECTED')) &
-        (FT_Age_tab.expect.str.contains('1'))
-    ]
-
-    fill(data_FT_like, df_like)
-    fill(data_FT_post, df_post)
-    fill(data_FT_expect, df_expect)
-
-    # =========================
-    # CALCULS (inchangés)
-    # =========================
-    def compute(arr):
-        arr[:, 0, 3] = (
-            arr[:, 0, 2].astype(float) /
-            arr[:, 0, 1].astype(float) *
-            arr[:, 0, 0].astype(float)
-        )
-        arr[:, 0, 7] = (
-            arr[:, 0, 9].astype(float) /
-            arr[:, 0, 8].astype(float) *
-            arr[:, 0, 6].astype(float)
-        )
-
-    compute(data_FT_like)
-    compute(data_FT_post)
-    compute(data_FT_expect)
-
-    return data_FT_like, data_FT_post, data_FT_expect
-
-
-# === FT LENGTH === # def extract_He_Ages(data, data_He_Maxlike, data_He_MaxPost, data_He_Expect)
-
-def extract_FT_Length(data):
-
-    col = data.columns[0]
-
-    # --- Détection du format ---
-    has_lc0 = data[col].str.contains('Lc0', na=False).any()
-
-    if has_lc0:
-        LFT_marker = 'Lc0 '
-        LFT_shift = 0
-    else:
-        LFT_marker = '1 0.100000 0.000000 0.000000 0.000000'
-        LFT_shift = 1
-
-    # --- Filtrage utile ---
-    mask = data[col].str.contains(
-        f'Max Like|Max Post|EXPECTED|File Name|{LFT_marker}',
-        na=False
-    )
-
-    df = data.loc[mask].copy().reset_index(drop=False)
-
-    results = []
-
-    # mémoire
-    mem_type = ""
-    mem_nom = ""
-    mem_expected = 0
-    Expected = False
-
-    # --- Parsing propre ---
-    for _, row in df.iterrows():
-
-        text = str(row[col])
-        original_idx = row["index"]
-
-        if 'Max Like' in text:
-            mem_type = text.replace(" ", "_")
-            continue
-
-        elif 'Max Post' in text:
-            mem_type = text.replace(" ", "_")
-            continue
-
-        elif 'EXPECTED' in text:
-            mem_type = text.replace(" ", "_")
-            Expected = True
-            continue
-
-        elif 'File Name =' in text:
-
-            if Expected:
-                mem_expected += 1
-                if mem_expected > 2:
-                    mem_expected = 1
-
-            nom = text.split('/')[-1]         
-            nom = utils.clean_name(nom)
-            mem_nom = nom
-
-            continue
-
-        elif LFT_marker in text:
-
-            results.append({
-                "nom": mem_nom,
-                "type": mem_type,
-                "expect": mem_expected,
-                "idx": original_idx
+# =============================================================================
+# 3. FT LENGTH
+# =============================================================================
+@dataclass(slots=True)
+class FTLengthRecord:
+    echantillon: str
+    model: str
+    expect: int
+    curve: numpy.ndarray                 # courbe prédite (N_LENGTH points)
+    obs_bar: numpy.ndarray | None        # histogramme observé (max_like seulement)
+
+
+class FTLengthParser:
+    """Machine à états. Le marqueur de bloc dépend du format du fichier (avec ou sans 'Lc0')."""
+
+    N_LENGTH = 200          # points de la courbe (0 -> 20 µm, pas de 0.1)
+    STEP = 0.1
+    OBS_SLICE = (-20, -2)   # lignes de l'histogramme observé, relatives au marqueur
+    MARKER_LC0 = ("Lc0 ", 0)                                  # (marqueur, décalage)
+    MARKER_OLD = ("1 0.100000 0.000000 0.000000 0.000000", 1)
+
+    def __init__(self, *, data=None):
+        self.mem_type = ""
+        self.mem_expected = 1
+        self.expected_flag = False
+        self.nom = ""
+        self.marker, self.shift = self.MARKER_LC0
+        self.lines: list[str] = []
+        self.records: list[FTLengthRecord] = []
+        if data is not None:
+            self.process_file(data)
+
+    def process_file(self, data):
+        has_lc0 = _text_lines(data).str.contains("Lc0", na=False).any()
+        self.marker, self.shift = self.MARKER_LC0 if has_lc0 else self.MARKER_OLD
+        pattern = f"Max Like|Max Post|EXPECTED|File Name|{re.escape(self.marker)}"
+        self.lines, positions = _scan(data, pattern)
+        for i in positions:
+            self.feed(self.lines[i], i)
+
+    def feed(self, text: str, idx: int):
+        text = text.strip()
+        model = _model_of(text)
+        if model is not None:
+            self.mem_type = model
+            self.expected_flag = model == "expected"
+            if self.expected_flag:
+                self.mem_expected = 0
+        elif text.startswith("File Name ="):
+            if self.expected_flag:
+                self.mem_expected = self.mem_expected % 2 + 1
+            self.nom = clean_name(text.split("/")[-1])
+        elif self.marker in text:
+            self._on_block(idx)
+
+    def _on_block(self, a):
+        start = a + 1 - self.shift
+        pred = _float_block(self.lines[start:start + self.N_LENGTH], 3)[:, 2]   # colonne 'curve'
+        curve = numpy.full(self.N_LENGTH, numpy.nan)
+        curve[:len(pred)] = pred
+
+        obs_bar = None
+        if self.mem_type == "max_like":
+            lo, hi = self.OBS_SLICE
+            bars = _float_block(self.lines[a + lo:a + hi], 3)[:, 2]
+            obs_bar = numpy.full(self.N_LENGTH, numpy.nan)
+            # même placement qu'avant : une barre tous les 10 points (1 µm), à partir de 1 µm
+            for k, v in enumerate(bars, start=1):
+                if 10 * k < self.N_LENGTH:
+                    obs_bar[10 * k] = v
+
+        self.records.append(FTLengthRecord(self.nom, self.mem_type, self.mem_expected, curve, obs_bar))
+
+    def to_pandas(self, keep_expected: int = 1):
+        """Format « à plat » : une ligne par (model, echantillon, length)."""
+        recs = [r for r in self.records if r.model != "expected" or r.expect == keep_expected]
+        if not recs:
+            return None
+        length = numpy.round(numpy.arange(self.N_LENGTH) * self.STEP, 1)
+        frames = [
+            pandas.DataFrame({
+                "model": r.model,
+                "echantillon": r.echantillon,
+                "length": length,
+                "curve": r.curve,
+                "obs_bar": r.obs_bar if r.obs_bar is not None else numpy.nan,
             })
+            for r in recs
+        ]
+        return pandas.concat(frames, ignore_index=True)
 
-    if not results:
-        return None
-
-    FT_Length_tab = DataFrame(results)
-
-    # --- Dimensions ---
-    nb_ech = FT_Length_tab[FT_Length_tab.type.str.contains('Max_Like', na=False)].shape[0]
-
-    X = range(6)
-    Y = range(200)
-    echantillon = range(nb_ech)
-
-    data_FT_Lenght = DataArray(
-        data=numpy.full((len(echantillon), len(Y), len(X)), numpy.nan, dtype=object),
-        coords={'X': X, 'Y': Y, 'echantillon': echantillon},
-        dims=('echantillon', 'Y', 'X')
-    )
-
-    # --- Axe longueur ---
-    for n in range(len(echantillon)):
-        data_FT_Lenght[n, :, 0] = numpy.arange(0, 20, step=0.1)
-
-    # =========================
-    # OBSERVED (Max Like)
-    # =========================
-    subset = FT_Length_tab[FT_Length_tab.type.str.contains('Max_Like', na=False)].reset_index(drop=True)
-
-    for n, row in subset.iterrows():
-
-        a = row["idx"]
-
-        obs = data.iloc[a - 20 : a - 2, 0]
-        obs = obs.str.split(expand=True)
-        obs.columns = ["lenght", "curve", "bar"]
-
-        arr = numpy.full((20, 10), numpy.nan)
-        arr[1:19, 0] = obs["bar"].astype(float)
-
-        data_FT_Lenght[n, :, 1] = arr.ravel()
-        data_FT_Lenght[n, 0, 5] = row["nom"]
-
-    # =========================
-    # PREDICTIONS
-    # =========================
-    def fill_pred(column_idx, subset):
-
-        subset = subset.reset_index(drop=True)
-
-        for n, row in subset.iterrows():
-
-            a = row["idx"]
-
-            pred = data.iloc[a + 1 - LFT_shift : a + 201 - LFT_shift, 0]
-            pred = pred.str.split(expand=True)
-
-            # garder uniquement les colonnes utiles
-            pred = pred.iloc[:, :3].copy()
-            pred.columns = ["number", "lenght", "curve"]
-
-            data_FT_Lenght[n, :, column_idx] = pred["curve"].astype(float)
-
-    fill_pred(2, FT_Length_tab[FT_Length_tab.type.str.contains('Max_Like', na=False)])
-    fill_pred(3, FT_Length_tab[FT_Length_tab.type.str.contains('Max_Post', na=False)])
-    fill_pred(4, FT_Length_tab[FT_Length_tab.expect.astype(str).str.contains('1', na=False)])
-
-    return data_FT_Lenght
+    def to_xarray(self, keep_expected: int = 1):
+        df = self.to_pandas(keep_expected)
+        if df is None:
+            return None
+        return _dense_dataset(
+            df, ("model", "echantillon", "length"),
+            {"model": _model_order(df["model"]),
+             "echantillon": _first_seen(df["echantillon"]),
+             "length": _first_seen(df["length"])},
+        )
 
 
-# === RESAMPLES PARAMETERS === # def extract_resample(data)
+# =============================================================================
+# 4. t(T) PRÉDITS (Max Like / Max Post / EXPECTED / mode / enveloppes)
+# =============================================================================
+@dataclass(slots=True)
+class TtPathRecord:
+    sample_id: int
+    model: str                 # max_like | max_post | expected | max_mode | env_sup | env_inf
+    time: numpy.ndarray
+    temp: numpy.ndarray
 
-def extract_resample(data):
 
-    nb_sample = int(data.iloc[0,0])
-    nb_iteration= int(data.iloc[1 + nb_sample, 0])
+class TtPredParser:
+    """Machine à états sur 'Sample ID' / 'MODE'. `sample_list` (optionnel) reçoit max_time_ comme avant."""
 
-    # retriver sample information ("header" of the file)
-    tab_info = data.iloc[1:1 + nb_sample]
-    tab_info = tab_info[0].str.split('\t', n=-1, expand=True)
-    tab_info.rename(columns={0:"Sample_nb",1:"obs_FT_age",2:"obs_MLT",3:"obs_kin",4:"obs_kin_error",5:"nb_He"},inplace=True)
-    nb_max_he = int(tab_info['nb_He'].astype(int).max())
-    
-    # put samples information in a first xarray as usual for data explotation
-    X = range(6 + nb_max_he * 2) #Sample_nb, obs_FT_age, obs_MLT, obs_FT_kin, obs_kin_error, nb_he, + he + he_error
-    Y = range(nb_sample) #
-    data_init = DataArray(
-        data=numpy.full((len(Y),len(X)), numpy.nan),
-        coords={'data': X, 'sample': Y},
-        dims=('sample', 'data')
-    )
-    data_init = DataArray(tab_info)   
+    FILTER_PATTERN = "Max Like|Max Post|EXPECTED|Sample ID|MODE"
+    # colonnes du bloc EXPECTED : Time, T_Expected, T_Mode, T_env_sup, T_env_inf
+    EXPECTED_COLUMNS = (("expected", 1), ("max_mode", 2), ("env_sup", 3), ("env_inf", 4))
+    PATH_ORDER = ("max_like", "max_post", "expected", "max_mode", "env_sup", "env_inf")
 
-    # retriver sampling data
-    tab_data = data.iloc[1 + nb_sample + 1 : 1 + nb_sample + 1  + (nb_iteration*nb_sample)]
-    #step_iteration = int(tab_data.iloc[0].str.split(' ', n=-1, expand=True)[0])
-    split_data = tab_data[0].str.split(' ', n=-1, expand=True)
-    tab_data[0] = numpy.where(split_data[1].astype(float) < 0,tab_data[0],"it like " + tab_data[0])
-    tab_data = tab_data[0].str.split(' ', expand=True, n=-1)
-    tab_data.rename(columns={0:"iteration",1:"likelihood",2:"sample",4:"FT kin",5:"nb_He"},inplace=True)
+    def __init__(self, *, data=None, sample_list=None):
+        self.sample_list = sample_list
+        self.mem_type = ""
+        self.in_mode = False
+        self.lines: list[str] = []
+        self.records: list[TtPathRecord] = []
+        if data is not None:
+            self.process_file(data)
 
-    # put samples information in a second xarray as usual for data explotation
-    Iteration = range(nb_iteration)
-    Donne = range(nb_max_he + 3) #iteration,like,FT kin + He kin 
-    Sample = range(nb_sample)
-    data_resample = DataArray(
-        data=numpy.full((len(Sample),len(Donne),len(Iteration)), numpy.nan, dtype=object),
-        coords={'X': Iteration, 'Y': Donne, 'Sample': Sample},
-        dims=('Sample','Y', 'X')
-    )
+    def process_file(self, data):
+        self.lines, positions = _scan(data, self.FILTER_PATTERN)
+        for i in positions:
+            self.feed(self.lines[i], i)
 
-    tab_data_base = tab_data[tab_data['sample'] == "0"]
-    
-    for i in range(nb_sample):
-        sample_tab_data = tab_data[tab_data['sample'] == str(i)]
+    def feed(self, text: str, idx: int):
+        text = text.strip()
+        model = _model_of(text)
+        if model is not None:
+            self.mem_type = model
+        elif text.startswith("MODE"):                 # 'MODE' ... 'MODEEND'
+            self.in_mode = "END" not in text
+        elif text.startswith("Sample ID ="):
+            self._on_expected(text, idx)
+        elif text.startswith("Sample ID"):
+            self._on_standard(text, idx)
 
-        data_resample[i,0,:] = tab_data_base['iteration'].astype(int)
-        data_resample[i,1,:] = tab_data_base['likelihood'].astype(float)
-        data_resample[i,2,:] = sample_tab_data['FT kin'].astype(float)
-        #handle the strange distribution
-        for j in range(int(sample_tab_data['nb_He'].iloc[0])):
-            if j == 0: 
-                data_resample[i,3+j,:] = sample_tab_data.iloc[:,5+2].astype(float)
-            else:
-                data_resample[i,3+j,:] = sample_tab_data.iloc[:,5+4+(2*j)].astype(float)
-    
-    return data_init, data_resample
+    def _on_standard(self, text, idx):
+        """Chemin Max Like / Max Post."""
+        if self.mem_type == "expected":
+            return
+        sample_id = int(text.split()[2])
+        nb_constrain = int(self.lines[idx + 1])
+        nb_point = int(self.lines[idx + 2 + nb_constrain]) + 1
+        start = idx + 3 + nb_constrain
+        arr = _float_block(self.lines[start:start + nb_point], 2)
+        self.records.append(TtPathRecord(sample_id, self.mem_type, arr[:, 0], arr[:, 1]))
 
+    def _on_expected(self, text, idx):
+        """Bloc EXPECTED : 4 chemins (expected, mode, enveloppes) partageant l'axe du temps."""
+        if self.in_mode:
+            return
+        sample_id = int(text.split()[3])
+        # l'en-tête annonce n points, mais le fichier contient aussi le point t = 0 : n + 1 lignes
+        nb_point = int(self.lines[idx + 1].split()[0]) + 1
+        arr = _float_block(self.lines[idx + 2:idx + 2 + nb_point], 5)
+        if self.sample_list is not None:
+            self.sample_list.get_sample_by_id(sample_id).max_time_ = numpy.nanmax(arr[:, 0])
+        for model, col in self.EXPECTED_COLUMNS:
+            self.records.append(TtPathRecord(sample_id, model, arr[:, 0], arr[:, col]))
+
+    def to_pandas(self):
+        """Format « à plat » : une ligne par (model, sample_id, point)."""
+        if not self.records:
+            return None
+        frames = [
+            pandas.DataFrame({
+                "model": r.model,
+                "sample_id": r.sample_id,
+                "point": numpy.arange(len(r.time)),
+                "time": r.time,
+                "temp": r.temp,
+            })
+            for r in self.records
+        ]
+        return pandas.concat(frames, ignore_index=True)
+
+    def to_xarray(self):
+        df = self.to_pandas()
+        if df is None:
+            return None
+        return _dense_dataset(
+            df, ("model", "sample_id", "point"),
+            {"model": _model_order(df["model"], full=self.PATH_ORDER),
+             "sample_id": _first_seen(df["sample_id"]),
+             "point": list(range(int(df["point"].max()) + 1))},
+        )
+
+
+# =============================================================================
+# 5. HISTOIRE t(T) (CHAIN)
+# =============================================================================
+class TtHistoryParser:
+    """Bloc 'CHAIN' ... 'CHAIN END' : une ligne par itération, longueur variable."""
+
+    N_HEAD = 4          # Step, Likelihood, Posterior, nb_point
+    ROUND = 2
+
+    def __init__(self, *, data=None):
+        self.nb_sample = 0
+        self.head = None        # (n_iter, 4)
+        self.body = None        # (n_iter, n_point, n_val)
+        self.n_val = 0
+        if data is not None:
+            self.process_file(data)
+
+    def process_file(self, data):
+        col = data.iloc[:, 0].astype(str)
+        loc = numpy.flatnonzero(col.str.contains("CHAIN", na=False).to_numpy())
+        if len(loc) < 2:
+            return
+        self.nb_sample = int(col.iloc[0])
+        rows = col.iloc[loc[0] + 1: loc[1]]                      # toutes les itérations
+        tab = rows.str.split(expand=True).apply(to_numeric, errors="coerce").round(self.ROUND)
+
+        # point = (time, temp, z) s'il y a plusieurs échantillons, (time, temp) sinon
+        self.n_val = 3 if self.nb_sample > 1 else 2
+        head = tab.iloc[:, :self.N_HEAD].to_numpy(dtype=float)
+        body = tab.iloc[:, self.N_HEAD:].to_numpy(dtype=float)
+        n_point = -(-body.shape[1] // self.n_val)                # arrondi au-dessus
+        padded = numpy.full((body.shape[0], n_point * self.n_val), numpy.nan)
+        padded[:, :body.shape[1]] = body
+        self.head = head
+        self.body = padded.reshape(body.shape[0], n_point, self.n_val)
+
+    def to_pandas(self):
+        """Format « à plat » : une ligne par (iteration, point) réellement présent.
+
+        Le remplissage NaN des itérations plus courtes n'est pas stocké ; le point 0 de chaque
+        itération est toujours conservé pour ne perdre aucune itération.
+        """
+        if self.head is None:
+            return None
+        valid = ~numpy.isnan(self.body).all(axis=2)
+        valid[:, 0] = True
+        it, pt = numpy.nonzero(valid)
+        cols = {
+            "iteration": it,
+            "point": pt,
+            "step": self.head[it, 0],
+            "likelihood": self.head[it, 1],
+            "posterior": self.head[it, 2],
+            "nb_point": self.head[it, 3],
+            "time": self.body[it, pt, 0],
+            "temp": self.body[it, pt, 1],
+        }
+        if self.n_val > 2:
+            cols["z"] = self.body[it, pt, 2]
+        return pandas.DataFrame(cols)
+
+    def to_xarray(self):
+        df = self.to_pandas()
+        if df is None:
+            return None
+        per_iteration = ("iteration",)
+        return _dense_dataset(
+            df, ("iteration", "point"),
+            {"iteration": list(range(int(df["iteration"].max()) + 1)),
+             "point": list(range(int(df["point"].max()) + 1))},
+            var_dims={"step": per_iteration, "likelihood": per_iteration,
+                      "posterior": per_iteration, "nb_point": per_iteration},
+        )
+
+
+# =============================================================================
+# 6. GRILLE DES HISTOIRES (probabilité t-T + enveloppes)
+# =============================================================================
+class GridHistoryParser:
+    """Un bloc par 'Sample' : en-tête (nb_time nb_tempe time_step max_temp) puis nb_time lignes."""
+
+    SAMPLE_MARKER = "Sample"
+    ENVELOPES = {"068": 0.6827, "096": 0.9545, "100": 0.9973}
+    PER_SAMPLE = ("nb_time", "n_row", "nb_tempe", "time_step", "max_tempe")
+
+    def __init__(self, *, data=None):
+        self.samples = []      # un dict par échantillon
+        if data is not None:
+            self.process_file(data)
+
+    def process_file(self, data):
+        lines, positions = _scan(data, self.SAMPLE_MARKER)
+        header = str(data.columns[0])
+        if header.startswith(self.SAMPLE_MARKER):
+            # le chargeur a pris la 1re ligne du fichier ('Sample 0 ...') pour un nom de colonne : on la rétablit
+            lines = [header] + lines
+            positions = numpy.concatenate(([0], positions + 1))
+        for k, i in enumerate(positions):
+            end = positions[k + 1] if k + 1 < len(positions) else len(lines)    # fin du bloc
+            self.samples.append(self._read_sample(lines, i, end))
+
+    def _read_sample(self, lines, idx, end):
+        """L'en-tête annonce nb_time, mais le bloc contient nb_time + 1 lignes (de t = 0 à t = nb_time * time_step,
+        du présent vers le plus ancien). On les lit toutes ; un fichier à nb_time lignes reste accepté."""
+        head = lines[idx + 1].split()
+        nb_time, nb_tempe = int(head[0]), int(head[1])
+        time_step, max_temp = float(head[2]), int(head[3])
+
+        rows = [l for l in lines[idx + 2: end] if l.strip()][: nb_time + 1]
+        block = numpy.array([l.split() for l in rows], dtype=float)
+        n_row = block.shape[0]
+        num_path = block[:, -1]
+        values = (block[:, :-1] / num_path[:, None]).T               # (nb_tempe, n_row)
+
+        env = {}
+        for tag, level in self.ENVELOPES.items():
+            lo = numpy.empty(n_row)
+            hi = numpy.empty(n_row)
+            for m in range(n_row):
+                lo[m], hi[m] = utils.find_envelop(values[:, m], level)
+            env[f"env_{tag}_min"] = lo - max_temp
+            env[f"env_{tag}_max"] = hi - max_temp
+
+        return {"prob": values * 100, "env": env, "nb_time": nb_time, "n_row": n_row,
+                "nb_tempe": nb_tempe, "time_step": time_step, "max_tempe": max_temp}
+
+    def to_pandas(self):
+        """Format « à plat » : une ligne par (sample, temperature, time).
+
+        Les enveloppes (par sample et time) et les infos par échantillon sont répétées sur les lignes.
+        """
+        if not self.samples:
+            return None
+        frames = []
+        for i, s in enumerate(self.samples):
+            temp_idx, time_idx = numpy.meshgrid(
+                numpy.arange(s["nb_tempe"]), numpy.arange(s["n_row"]), indexing="ij")
+            time_idx = time_idx.ravel()
+            cols = {
+                "sample": i,
+                "temperature": temp_idx.ravel(),
+                "time": time_idx,
+                "prob": s["prob"].ravel(),
+            }
+            for key, values in s["env"].items():
+                cols[key] = values[time_idx]
+            for key in self.PER_SAMPLE:
+                cols[key] = s[key]
+            frames.append(pandas.DataFrame(cols))
+        return pandas.concat(frames, ignore_index=True)
+
+    def to_xarray(self):
+        df = self.to_pandas()
+        if df is None:
+            return None
+        per_sample_time = ("sample", "time")
+        var_dims = {c: per_sample_time for c in df.columns if c.startswith("env_")}
+        var_dims.update({k: ("sample",) for k in self.PER_SAMPLE})
+        return _dense_dataset(
+            df, ("sample", "temperature", "time"),
+            {"sample": list(range(len(self.samples))),
+             "temperature": list(range(int(df["temperature"].max()) + 1)),
+             "time": list(range(int(df["time"].max()) + 1))},
+            var_dims=var_dims,
+        )
+
+
+# =============================================================================
+# 7. CONTRAINTES
+# =============================================================================
+@dataclass(slots=True)
+class ConstrainRecord:
+    time: float
+    dtime: float
+    temp: float
+    dtemp: float
+    flag: float
+    kind: str      # "explo_box" (1re ligne) | "external_contraint"
+
+
+class ConstrainParser:
+    """Bloc 'Setting tt points 1 = n' suivi de n lignes (Time dTime Temp dTemp ?).
+
+    Les contraintes propres aux échantillons ('Setting tt points 2, 3...') étaient désactivées
+    dans l'ancien code ('not usable by now') et ne sont pas lues ici non plus.
+    """
+
+    MARKER = "Setting tt points 1 ="
+    COLUMNS = ("time", "dtime", "temp", "dtemp", "flag")
+
+    def __init__(self, *, data=None):
+        self.records: list[ConstrainRecord] = []
+        if data is not None:
+            self.process_file(data)
+
+    def process_file(self, data):
+        lines = _text_lines(data).tolist()
+        for i, line in enumerate(lines):
+            if self.MARKER in line:
+                self._read_block(lines, i)
+                break
+
+    def _read_block(self, lines, idx):
+        nb = int(lines[idx].split()[5])              # 'Setting tt points 1 = <nb>'
+        arr = _float_block(lines[idx + 1: idx + 1 + nb], len(self.COLUMNS))
+        for k, row in enumerate(arr):
+            self.records.append(ConstrainRecord(
+                *row, kind="explo_box" if k == 0 else "external_contraint"))
+
+    def to_pandas(self):
+        if not self.records:
+            return None
+        return pandas.DataFrame([asdict(r) for r in self.records]).rename_axis("constrain_n")
+
+    def to_xarray(self):
+        import xarray
+        df = self.to_pandas()
+        if df is None:
+            return None
+        data_vars = {c: ("constrain_n", df[c].to_numpy(dtype=float)) for c in self.COLUMNS}
+        data_vars["kind"] = ("constrain_n", df["kind"].to_numpy(dtype=object))
+        return xarray.Dataset(data_vars, coords={"constrain_n": numpy.arange(len(df))})
+
+
+# =============================================================================
+# 8. RESAMPLE
+# =============================================================================
+class ResampleParser:
+    """Fichier de rééchantillonnage : en-tête échantillons, puis nb_iteration x nb_sample lignes.
+
+    Deux formats de ligne : avec 'iteration likelihood' en tête (vraisemblance < 0) ou sans
+    (les lignes suivantes de la même itération) ; ces dernières sont préfixées de deux jetons
+    fictifs pour aligner les colonnes (même astuce que l'ancien code).
+    """
+
+    HEAD_COLS = ("sample_nb", "obs_ft_age", "obs_mlt", "obs_kin", "obs_kin_error", "nb_he")
+    COL_SAMPLE, COL_FT_KIN, COL_NB_HE = 2, 4, 5
+
+    @staticmethod
+    def _he_col(j):
+        """Colonne de la cinétique du He n°j (disposition irrégulière du fichier)."""
+        return 5 + 2 if j == 0 else 5 + 4 + 2 * j
+
+    def __init__(self, *, data=None):
+        self.nb_sample = 0
+        self.nb_iteration = 0
+        self.info = None          # DataFrame (une ligne par échantillon)
+        self.rows = None          # DataFrame (une ligne par (itération, échantillon))
+        self.he_kin = None        # (n_rows, max_he)
+        if data is not None:
+            self.process_file(data)
+
+    def process_file(self, data):
+        lines = _text_lines(data).tolist()
+        self.nb_sample = int(lines[0])
+        self.nb_iteration = int(lines[1 + self.nb_sample])
+
+        # --- en-tête : un échantillon par ligne, séparé par des tabulations ---
+        info_rows = [[to_float(t) for t in l.rstrip("\r\n").split("\t")] for l in lines[1:1 + self.nb_sample]]
+        width = max(len(r) for r in info_rows)
+        info = pandas.DataFrame([r + [numpy.nan] * (width - len(r)) for r in info_rows])
+        n_head = len(self.HEAD_COLS)
+        he_names = [f"he{k // 2}" if k % 2 == 0 else f"he{k // 2}_error" for k in range(width - n_head)]
+        info.columns = list(self.HEAD_COLS) + he_names
+        self.info = info
+
+        # --- données : une ligne par (itération, échantillon) ---
+        start = 2 + self.nb_sample
+        raw = lines[start:start + self.nb_iteration * self.nb_sample]
+        recs, hek = [], []
+        for line in raw:
+            tok = line.split()
+            if len(tok) < 2 or not to_float(tok[1]) < 0:             # pas de 'iteration likelihood'
+                tok = ["nan", "nan"] + tok
+            nb_he = int(to_float(tok[self.COL_NB_HE], 0)) if len(tok) > self.COL_NB_HE else 0
+            recs.append((to_float(tok[0]), to_float(tok[1]), int(to_float(tok[self.COL_SAMPLE], -1)),
+                         to_float(tok[self.COL_FT_KIN]) if len(tok) > self.COL_FT_KIN else numpy.nan,
+                         nb_he))
+            hek.append([to_float(tok[self._he_col(j)]) if self._he_col(j) < len(tok) else numpy.nan
+                        for j in range(nb_he)])
+        self.rows = pandas.DataFrame(recs, columns=["iteration", "likelihood", "sample", "ft_kin", "nb_he"])
+        max_he = max((len(h) for h in hek), default=0)
+        self.he_kin = numpy.full((len(hek), max_he), numpy.nan)
+        for i, h in enumerate(hek):
+            self.he_kin[i, :len(h)] = h
+
+    def to_pandas(self):
+        """Format « à plat » : une ligne par (sample, iteration_nb, he).
+
+        `iteration` et `likelihood` viennent des lignes de l'échantillon 0 (une valeur par
+        iteration_nb) ; `nb_he` et les `info_*` (observations) sont répétés par échantillon.
+        Un échantillon n'a de lignes que pour ses propres He (au moins une ligne he = 0).
+        """
+        if self.rows is None or self.rows.empty:
+            return None
+        rows = self.rows[self.rows["sample"].between(0, self.nb_sample - 1)].copy()
+        rows["iteration_nb"] = rows.groupby("sample").cumcount()
+        rows = rows[rows["iteration_nb"] < self.nb_iteration]
+        he_kin = self.he_kin[rows.index.to_numpy()] if self.he_kin.shape[1] else None
+
+        # iteration / likelihood : lus sur l'échantillon 0, alignés sur iteration_nb
+        base = rows[rows["sample"] == 0].set_index("iteration_nb")
+        rows["iteration"] = rows["iteration_nb"].map(base["iteration"])
+        rows["likelihood"] = rows["iteration_nb"].map(base["likelihood"])
+        rows["nb_he"] = rows.groupby("sample")["nb_he"].transform("first")     # valeur du 1er enregistrement
+
+        # observations par échantillon (ligne i de l'en-tête = échantillon i)
+        for col in self.info.columns:
+            rows[f"info_{col}"] = rows["sample"].map(
+                pandas.Series(self.info[col].to_numpy(dtype=float)[:self.nb_sample]))
+
+        # une ligne par He : au moins he = 0 pour ne perdre aucune ligne
+        n_he = numpy.maximum(rows["nb_he"].to_numpy().astype(int), 1)
+        pos = numpy.repeat(numpy.arange(len(rows)), n_he)                        # position dans `rows`
+        he = numpy.concatenate([numpy.arange(k) for k in n_he])
+        out = rows.iloc[pos].reset_index(drop=True)
+        out["he"] = he
+        out["he_kin"] = he_kin[pos, he] if he_kin is not None else numpy.nan
+
+        front = ["sample", "iteration_nb", "he", "iteration", "likelihood", "ft_kin", "he_kin", "nb_he"]
+        return out[front + [c for c in out.columns if c.startswith("info_")]]
+
+    def to_xarray(self):
+        df = self.to_pandas()
+        if df is None:
+            return None
+        per_iteration = ("iteration_nb",)
+        per_sample = ("sample",)
+        var_dims = {"iteration": per_iteration, "likelihood": per_iteration,
+                    "ft_kin": ("sample", "iteration_nb"), "nb_he": per_sample}
+        var_dims.update({c: per_sample for c in df.columns if c.startswith("info_")})
+        return _dense_dataset(
+            df, ("sample", "he", "iteration_nb"),
+            {"sample": list(range(self.nb_sample)),
+             "he": list(range(int(df["he"].max()) + 1)),
+             "iteration_nb": list(range(self.nb_iteration))},
+            var_dims=var_dims,
+        )
