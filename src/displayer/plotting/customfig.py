@@ -253,3 +253,50 @@ class ResampleFig(Figure):
                 self.axs[i].tick_params(axis='x', labeltop=False, labelbottom=True)
                 self.axs[i].xaxis.set_major_formatter(FuncFormatter(lambda x, p: '{:,}'.format(int(x)).replace(",", " ")))
 
+
+class ChainFig(Figure):
+    
+    def __init__(self, *args, num_chain=2, font_size=11, **kwargs):
+        self.num_chain = num_chain
+        self.num_graphs = num_chain + 1
+        super().__init__(figsize=(10, self.num_graphs * 3))
+        
+        self.set_chart_parameters()
+        #self.tight_layout()
+        
+        
+        self.font_size = font_size
+
+    
+    def set_chart_parameters(self, *, font_size = 11):
+        params = {
+                 'legend.title_fontsize': font_size + 2,
+                 'legend.fontsize': font_size,
+                 'axes.labelsize': font_size,
+                 'axes.titlesize':font_size + 2,
+                 'xtick.labelsize':font_size - 2,
+                 'ytick.labelsize':font_size - 2,
+                 'font.size':font_size - 2,
+                 "axes.titlecolor": "black",
+                 "axes.labelcolor": "black",
+                 "xtick.color": "black",
+                 "ytick.color": "black",
+                 
+                 #'figure.dpi': 300,
+                 }
+        rcParams.update(params)
+        
+    def update_size(self, num_chain):
+        self.num_chain = num_chain
+        self.num_graphs = num_chain + 1
+        self.clf()
+        
+        self.set_chart_parameters()
+        #self.tight_layout()
+        
+        self.set_size_inches(10, self.num_graphs * 3, forward=True)
+        self.axs = self.subplots(self.num_graphs, 1, sharex=True)
+        
+                
+    def plot_resample(self, resample, sample_list):
+        """resample : Dataset (sample, he, iteration_nb) produit par ResampleParser."""

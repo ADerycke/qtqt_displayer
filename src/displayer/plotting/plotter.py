@@ -1,6 +1,8 @@
 # IMPORT LIBRARY
 
 #basic librairy
+import warnings
+
 import numpy
 
 #for plotting 
@@ -44,39 +46,90 @@ def _trim(time, temp):
     return numpy.column_stack((time[ok], temp[ok]))
 
 
-# === FIG : plot_iteration === plot_iteration(tT_history, info_list):
+def selected_chain(tT_history, chain=-1):
+    """Numéro de la chaîne affichée. chain = -1 (automatique) : la chaîne 0 avec parallel tempering,
+    sinon celle qui contient la likelihood maximale."""
+    if int(chain) != -1:
+        return int(chain)
+    if "chain" not in tT_history or tT_history.attrs.get("tempering", 0):
+        return 0
+    return int(tT_history["chain"].values[numpy.nanargmax(tT_history["likelihood"].values)])
 
-def plot_iteration(plot_list, tT_history, info_list):
+
+def _chain_rows(tT_history, chain):
+    """Lignes de tT_history qui appartiennent à la chaîne `chain` (toutes sans variable 'chain')."""
+    if "chain" not in tT_history:
+        return numpy.arange(len(tT_history["step"].values))
+    chain = selected_chain(tT_history, chain)
+    chains = tT_history["chain"].values
+    rows = numpy.flatnonzero(chains == chain)
+    if rows.size == 0:
+        available = ", ".join(str(int(n)) for n in numpy.unique(chains))
+        raise ValueError(f"Chaîne {chain} absente (disponibles : {available}). "
+                         "Avec tempering, les autres chaînes demandent le fichier _PTchain du même run.")
+    return rows
+
+
+def has_posterior(tT_history, chain=-1):
+    """False pour une chaîne dont le posterior n'est pas calculé (tempering, température différente de 1)."""
+    return bool(numpy.isfinite(tT_history["posterior"].values[_chain_rows(tT_history, chain)]).any())
+
+
+def posterior_options(tT_history, chain, color, classement):
+    """(color, classement) utilisables pour la chaîne : sans posterior, 'Posterior' devient 'Likelihood'."""
+    if has_posterior(tT_history, chain) or not ('Post' in color or 'Post' in classement):
+        return color, classement
+    warnings.warn("Pas de posterior pour cette chaîne : couleur et ordre des chemins selon la likelihood")
+    return tuple('Likelihood' if 'Post' in key else key for key in (color, classement))
+
+
+# === FIG : plot_iteration === plot_iteration(tT_history, info_list, chain=-1):
+
+def plot_iteration(plot_list, tT_history, info_list, *, chain=-1):
+    """Likelihood et posterior par itération d'une seule chaîne (`chain`, voir selected_chain).
+
+    Sans posterior pour la chaîne, son graphe est masqué et la likelihood est tracée en gris."""
     
     # == detail graph ==
     plot_like = plot_list[0]
     plot_post = plot_list[1]
     
-    step = tT_history["step"].values
+    chain = selected_chain(tT_history, chain)
+    rows = _chain_rows(tT_history, chain)
+    step = tT_history["step"].values[rows]
+    with_post = has_posterior(tT_history, chain)
+    like_color = 'red' if with_post else 'grey'
     
     # === graphique du like ===
     plot_like.clear()
-    plot_like.plot(step, tT_history["likelihood"].values, color='red', linewidth = 0.5)
+    plot_like.plot(step, tT_history["likelihood"].values[rows], color=like_color, linewidth = 0.5)
     
     # === graphique du Post ===
     plot_post.clear()
-    plot_post.plot(step, tT_history["posterior"].values, color='blue', linewidth = 0.5)
+    plot_post.set_visible(with_post)
+    if with_post:
+        plot_post.plot(step, tT_history["posterior"].values[rows], color='blue', linewidth = 0.5)
 
     # Defining the label
     total_time = utils.val_to_time_str(info_list['time total'])
-    layout_iteration(plot_list, total_time = total_time)
+    several = info_list.get('Number of chains', 1) > 1 or (
+        "chain" in tT_history and len(numpy.unique(tT_history["chain"].values)) > 1)
+    layout_iteration(plot_list, total_time = total_time, like_color = like_color,
+                     chain = chain if several else None)
+    plot_like.spines['bottom'].set_visible(not with_post)
     
     
-def layout_iteration(plot_list, *, total_time = 'total time'):
+def layout_iteration(plot_list, *, total_time = 'total time', like_color = 'red', chain = None):
     
     # == detail graph ==
     plot_like = plot_list[0]
     plot_post = plot_list[1]
     
-    plot_like.set_xlabel('Exploration info.' + ' (' + total_time +')')
+    chain_text = '' if chain is None else f' - chain {chain}'
+    plot_like.set_xlabel('Exploration info.' + ' (' + total_time +')' + chain_text)
     plot_like.xaxis.set_label_position('top') 
     
-    plot_like.set_ylabel('likelihood', style='italic', color= 'red')
+    plot_like.set_ylabel('likelihood', style='italic', color= like_color)
     plot_like.yaxis.set_label_position('right') 
     plot_like.tick_params(labelbottom=False, labeltop=True, labelleft=True, labelright=False)
     plot_like.tick_params(axis='x', labelrotation=20)
@@ -313,11 +366,16 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
                   gradiant=30, surface_t=10, time_min=0, time_max=-1, temp_min=0, temp_max=-1, 
                   predicted_path = ['Max Like', 'Max Post', 'Expected'], main_sample = 0,
                   constante=[0], colormap=[''],
+                  chain=-1,
                   
                   parameters=None,
                   ):
     """tT_history : Dataset (iteration, point) ; tT_pred : Dataset (model, sample_id, point) ;
-    constrain : Dataset (constrain_n) ; grid : Dataset (sample, temperature, time), optionnel (heatmap)."""
+    constrain : Dataset (constrain_n) ; grid : Dataset (sample, temperature, time), optionnel (heatmap).
+
+    chain : chaîne dont on trace les chemins explorés (history 'all...') ; -1 (défaut) : chaîne 0
+    avec tempering, sinon celle de likelihood maximale. Les chemins prédits (tT_pred), les
+    enveloppes et la heatmap sont calculés par QTQt et ne sont pas filtrés."""
     
     # == detail graph ==
     custom_fig = plot_list[0]
@@ -342,6 +400,7 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
         predicted_path = parameters['predicted_paths']
         main_sample = parameters['main_sample']
         colormap = parameters['colormap']
+        chain = parameters.get('chain', chain)
         
 
     x_max=time_max
@@ -434,13 +493,14 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
         values = {"step": tT_history["step"].values,
                   "likelihood": tT_history["likelihood"].values,
                   "posterior": tT_history["posterior"].values}
+        color, classement = posterior_options(tT_history, chain, color, classement)
         color_key = 'posterior' if 'Post' in color else 'likelihood'
         order_key = ('step' if 'Iter' in classement else
                      'posterior' if 'Post' in classement else 'likelihood')
         
-        index = numpy.arange(len(values["step"]))
+        index = _chain_rows(tT_history, chain)
         if 'downscale' in history:
-            index = utils.tT_downscale(values[color_key])
+            index = index[utils.tT_downscale(values[color_key][index])]
         
         # tri : les valeurs les plus hautes sont dessinées en dernier
         index = index[numpy.argsort(values[order_key][index], kind="stable")]

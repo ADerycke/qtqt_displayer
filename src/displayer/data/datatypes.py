@@ -19,7 +19,8 @@ from . import utils, parser
 
 class RInversion:
     """Résultat d'une inversion QTQt : un fichier summary, plus les fichiers optionnels
-    `<nom>_tto_fix.txt` (grille des histoires) et `<nom>_Hierachical.txt` (resample cinétique).
+    `<nom>_tto_fix.txt` (grille des histoires), `<nom>_Hierachical.txt` (resample cinétique),
+    `<nom>_GRchain.txt` et `<nom>_PTchain.txt` (chaînes parallèles).
 
     Les tables sont des xarray.Dataset construits par les parseurs (parser.py) ; une table
     vaut None quand le fichier ne contient pas la donnée correspondante.
@@ -30,20 +31,28 @@ class RInversion:
     Attribut        Dimensions                               Parseur
     --------------  ---------------------------------------  -------------------
     constrain       constrain_n                              ConstrainParser
-    tT_history      iteration, point                         TtHistoryParser
+    tT_history      iteration, point                         TtHistoryParser ou PTChainParser
     tT_pred         model, sample_id, point                  TtPredParser
     He              model, echantillon, crystal_nb           HeAgeParser
     FT              model, echantillon                       FTAgeParser
     FT_length       model, echantillon, length               FTLengthParser
     grid            sample, temperature, time                GridHistoryParser   (_tto_fix)
     resample        sample, he, iteration_nb                 ResampleParser      (_Hierachical)
+    gr_chain        iteration, chain                         GRChainParser       (_GRchain)
+    pt_chain        iteration, point                         PTChainParser       (_PTchain)
+
+    `pt_chain` a le format de `tT_history`, burn-in compris. Quand il correspond au summary,
+    `tT_history` en est tiré (toutes les chaînes, itérations du summary seulement).
 
     `info_list` (dict), `samples_list` et `color_list` gardent leur nom et leur rôle.
     """
 
     TTO_SUFFIX = "_tto_fix"
     HIERARCHICAL_SUFFIX = "_Hierachical"          # orthographe du fichier QTQt
-    TABLES = ("constrain", "tT_history", "tT_pred", "He", "FT", "FT_length", "grid", "resample")
+    GRCHAIN_SUFFIX = "_GRchain"
+    PTCHAIN_SUFFIX = "_PTchain"
+    TABLES = ("constrain", "tT_history", "tT_pred", "He", "FT", "FT_length", "grid", "resample",
+              "gr_chain", "pt_chain")
 
     def __init__(self, *, data=None, filepath=None, samples_list=None, color_list=None):
 
@@ -63,6 +72,8 @@ class RInversion:
         # optional data
         self.grid = None
         self.resample = None
+        self.gr_chain = None
+        self.pt_chain = None
 
         if data is not None: self.update_data(data)
         if filepath is not None: self.process_file(filepath)
@@ -79,16 +90,18 @@ class RInversion:
         """
         summary = read_csv(filepath, sep='chaineimpossible', engine='python', encoding='latin1')
 
-        file_name, file_ext = path.splitext(filepath)
-        optional = []
-        for suffix in (cls.TTO_SUFFIX, cls.HIERARCHICAL_SUFFIX):
-            optional_path = file_name + suffix + file_ext
-            if path.exists(optional_path):
-                optional.append(read_csv(optional_path, sep='chaineimpossible', engine='python', header=None))
-            else:
-                optional.append(None)
+        return (summary,
+                cls._read_optional(filepath, cls.TTO_SUFFIX),
+                cls._read_optional(filepath, cls.HIERARCHICAL_SUFFIX))
 
-        return summary, optional[0], optional[1]
+    @staticmethod
+    def _read_optional(filepath, suffix):
+        """Fichier `<nom><suffix>.txt` lu sans en-tête, ou None s'il n'existe pas."""
+        file_name, file_ext = path.splitext(filepath)
+        optional_path = file_name + suffix + file_ext
+        if not path.exists(optional_path):
+            return None
+        return read_csv(optional_path, sep='chaineimpossible', engine='python', header=None)
 
     def process_file(self, filepath):
         """Lit les fichiers puis remplit toutes les tables."""
@@ -100,7 +113,7 @@ class RInversion:
         sample_parser = parser.SampleParser(data=summary, summary_name=file_name,
                                              color_list=self.color_list, samples_list=self.samples_list)
         self.color_list, self.samples_list = sample_parser.to_sample_list()
-        self.info_list = parser.InversionInfoParser(data=summary).to_dict()
+        self.info_list = parser.InversionInfoParser(data=summary).to_dict()      # summary seul
 
         # data of the summary file
         self.constrain = parser.ConstrainParser(data=summary).to_xarray()
@@ -113,8 +126,14 @@ class RInversion:
         # optional files
         self.grid = None if tto_fix is None else parser.GridHistoryParser(data=tto_fix).to_xarray()
         self.resample = None if hierarchical is None else parser.ResampleParser(data=hierarchical).to_xarray()
+        gr_chain = self._read_optional(filepath, self.GRCHAIN_SUFFIX)
+        pt_chain = self._read_optional(filepath, self.PTCHAIN_SUFFIX)
+        self.gr_chain = None if gr_chain is None else parser.GRChainParser(data=gr_chain).to_xarray()
+        self.pt_chain = None if pt_chain is None else parser.PTChainParser(data=pt_chain).to_xarray()
 
+        # compléments apportés par les fichiers optionnels
         self._update_eU()
+        self._update_chains()
 
     # ------------------------------------------------------------------
     # post-traitement
@@ -157,6 +176,61 @@ class RInversion:
                 warnings.warn(f"Resample : {has_he.sum()} cristaux pour '{sample.clean_name_}', {len(eu_model)} dans les résultats He")
             sample.eU_tab_ = [float(eu_model[j]) / (1 + float(percent[j]) / 100)
                               for j in numpy.flatnonzero(has_he) if j < len(eu_model)]
+
+    def _update_chains(self):
+        """Chaînes parallèles -> info_list (nombre, tempering, températures, échanges), gr_chain.step
+        et tT_history, remplacé par les chemins de _PTchain (toutes les chaînes, sans le burn-in).
+
+        Sans _GRchain ni _PTchain, info_list et tT_history gardent ce que montre le summary seul.
+        Ces fichiers empilent les runs d'une session : les tables ne contiennent que le dernier,
+        qui n'est utilisé que s'il correspond au summary (réécrit à chaque run) ; sinon alerte.
+        """
+        if self.tT_history is None or (self.gr_chain is None and self.pt_chain is None):
+            return
+
+        step = self.tT_history["step"].values
+        chain = self.tT_history["chain"].values.astype(int)
+        likelihood = self.tT_history["likelihood"].values
+        kept, rank = numpy.unique(step, return_inverse=True)      # itérations écrites dans le summary
+        n_summary = int(chain.max()) + 1                          # 1 (tempering) ou toutes les chaînes
+
+        def same(values, row):      # values : (itération, chaîne) ; le summary est arrondi à 0.01
+            return (n_summary <= values.shape[1]
+                    and bool(numpy.allclose(values[row, chain], likelihood, rtol=0, atol=0.006)))
+
+        gr_ok = pt_ok = None        # None : fichier absent
+        if self.gr_chain is not None:
+            values = self.gr_chain["likelihood"].values
+            gr_ok = len(values) == len(kept) and n_summary in (1, values.shape[1]) and same(values, rank)
+        if self.pt_chain is not None:
+            pt = self.pt_chain
+            tempering = bool(pt.attrs["tempering"])
+            temperatures = list(pt.attrs["temperatures"])
+            pt_step = pt["step"].values.astype(int)
+            row = {key: i for i, key in enumerate(zip(pt_step, pt["chain"].values.astype(int)))}
+            rows = [row.get(key) for key in zip(step.astype(int), chain)]     # lignes du summary
+            pt_ok = (n_summary == (1 if tempering else len(temperatures))
+                     and None not in rows
+                     and bool(numpy.allclose(pt["likelihood"].values[rows], likelihood, rtol=0, atol=0.006)))
+
+        for ok, suffix in ((gr_ok, self.GRCHAIN_SUFFIX), (pt_ok, self.PTCHAIN_SUFFIX)):
+            if ok is False:
+                warnings.warn(f"{suffix} : le dernier run ne correspond pas au summary")
+
+        if gr_ok:       # _GRchain n'a pas de numéro d'itération : on reprend ceux du summary
+            self.gr_chain = self.gr_chain.assign(step=("iteration", kept))
+
+        if pt_ok:                                   # source la plus complète
+            self.info_list.update(parser.InversionInfoParser.chain_info(
+                len(temperatures), tempering, temperatures,
+                dict(zip(pt.attrs["swap_pairs"], pt.attrs["swap_rates"]))))
+            keep = numpy.flatnonzero(numpy.isin(pt_step, kept))     # sans le burn-in
+            self.tT_history = pt.isel(iteration=keep).assign_coords(iteration=numpy.arange(len(keep)))
+        elif gr_ok and pt_ok is None:
+            n_chain = self.gr_chain.sizes["chain"]
+            tempering = n_chain > n_summary         # le summary ne garde alors que la chaîne 0
+            temperatures = [1.0] + [numpy.nan if tempering else 1.0] * (n_chain - 1)
+            self.info_list.update(parser.InversionInfoParser.chain_info(n_chain, tempering, temperatures))
 
     # ------------------------------------------------------------------
     # échange de données (ex. entre un thread de calcul et l'interface)

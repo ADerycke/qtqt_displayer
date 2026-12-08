@@ -14,6 +14,7 @@ from matplotlib.pyplot import figure
 # internal lib
 from displayer.data.datatypes import RInversion
 from displayer.plotting.customfig import InverseFig, ResampleFig
+from displayer.plotting import plotter
 from displayer.core import savers, workers
 
 
@@ -36,12 +37,19 @@ def process_one_file(filepath, export_paths, figure_param, *, color_list=None, s
         summary_samples = data_inversion.samples_list.list_summary_samples()
         figure_param["main_sample"] = max(summary_samples, key=lambda sample: sample.max_time_).id_
     
+    # chaîne sans posterior (tempering) : couleur et ordre des chemins selon la likelihood
+    if 'all' in figure_param['chemin']:
+        figure_param['hist_color'], figure_param['classement'] = plotter.posterior_options(
+            data_inversion.tT_history, figure_param.get('chain', -1),
+            figure_param['hist_color'], figure_param['classement'])
+    
     # CONTRUIRE LA FIGURE
     displayer_figure = figure(FigureClass=InverseFig)
     #displayer_figure.show()
 
     # AFFICHER LA FIGURE PRINCIPAL
-    displayer_figure.plot_iteration(data_inversion.tT_history, data_inversion.info_list)
+    displayer_figure.plot_iteration(data_inversion.tT_history, data_inversion.info_list,
+                                    chain=figure_param.get('chain', -1))
     displayer_figure.plot_pred_ages(data_inversion.He, data_inversion.FT,
                                    data_inversion.samples_list,
                                    model=figure_param['model'])
@@ -95,16 +103,21 @@ if __name__ == "__main__":
         # format for the exported data (empty = no export) :
         'tab_format' : '', # '', '.csv', '.xlsx'
         # format for the exported image (empty = no export) :
-        'fig_format': '.png', # '', ".png", ".pdf", ".svg",
+        'fig_format': '', # '', ".png", ".pdf", ".svg",
         
         # t(T) paths display options :
         #type of representation
-        'chemin' : 'all', # 'no', 'all', 'all-downscale', 'heatmap', 'simple'
+        'chemin' : 'all-downscale', # 'no', 'all', 'all-downscale', 'heatmap', 'simple'
         #color and order
         'hist_color' : "Likelihood", # "Posterior"
-        'colormap' : 'jet', # 'viridis_r', 'cividis_r', 'jet', 'QTQt_old',...
+        'colormap' : 'viridis_r', # 'viridis_r', 'cividis_r', 'jet', 'QTQt_old',...
         'classement':'Likelihood', # 'Likelihood', "Posterior", "Iteration"
                 
+        # parallel chains : chain to display
+        # -1 = automatic (chain 0 with tempering, otherwise the chain of the max likelihood), or 0, 1, 2...
+        # with tempering, chains other than 0 need the _PTchain file and have no posterior
+        'chain' : -1,
+        
         # multi sample parameters :
         'main_sample' : 'oldest', # int: number of the main samples,  "oldest": plot the oldest one, "all": plot all detail about samples
         

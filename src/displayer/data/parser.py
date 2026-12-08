@@ -1,7 +1,8 @@
 """Parseurs QTQt : un parseur = une classe autonome (pas de classe mère).
 
 Parseurs : SampleParser, InversionInfoParser (summary) | HeAgeParser, FTAgeParser, FTLengthParser,
-TtPredParser, TtHistoryParser, GridHistoryParser, ConstrainParser, ResampleParser.
+TtPredParser, TtHistoryParser, GridHistoryParser, ConstrainParser, ResampleParser,
+GRChainParser, PTChainParser (chaînes parallèles).
 Les fonctions partagées (clean_name, to_float, grab, find_envelop...) sont dans utils.py.
 
 Schéma commun à chaque parseur
@@ -21,10 +22,14 @@ Conventions de dimensions communes
     echantillon  : nom de l'échantillon (fichier de données)
     crystal_nb   : numéro d'ordre du cristal dans l'échantillon (He)
     sample_id    : numéro « Sample ID » du fichier de sortie (t(T), grille, resample)
+    chain        : numéro de la chaîne parallèle (0 = chaîne écrite dans le summary)
+    step         : numéro d'itération QTQt, burn-in compris (PT chain)
+    run          : rang du run dans un fichier de chaînes (QTQt les empile tant qu'il reste ouvert)
 """
 import re
 import warnings
-from dataclasses import dataclass, asdict
+from collections import Counter
+from dataclasses import dataclass, asdict, field
 
 import numpy
 import pandas
@@ -120,6 +125,18 @@ def _dense_dataset(df, dims, orders, var_dims=None):
     return xarray.Dataset(data_vars, coords={d: list(orders[d]) for d in dims})
 
 
+def _history_dataset(df):
+    """Format commun des chemins explorés (TtHistoryParser, PTChainParser) : dims (iteration, point),
+    step, chain, likelihood, posterior, nb_point par iteration ; time, temp, z par point."""
+    per_iteration = ("iteration",)
+    return _dense_dataset(
+        df, ("iteration", "point"),
+        {"iteration": list(range(int(df["iteration"].max()) + 1)),
+         "point": list(range(int(df["point"].max()) + 1))},
+        var_dims={name: per_iteration for name in ("step", "chain", "likelihood", "posterior", "nb_point")},
+    )
+
+
 # =============================================================================
 # 0. SUMMARY : liste des échantillons + paramètres d'inversion
 #    (pas de to_xarray : ce ne sont pas des tableaux)
@@ -176,7 +193,12 @@ class SampleParser:
 
 
 class InversionInfoParser:
-    """Paramètres d'inversion et taux d'acceptation, lus dans le fichier summary complet."""
+    """Paramètres d'inversion et taux d'acceptation, lus dans le fichier summary complet.
+
+    Les clés sur les chaînes (voir chain_info) décrivent ici ce que montre le summary seul :
+    plusieurs chaînes seulement s'il les contient toutes (sans tempering). RInversion les
+    complète avec les fichiers _GRchain / _PTchain quand ils existent.
+    """
 
     MOVE_NAMES = ("time", "temperature", "offset", "Birth", "Death", "FT", "He", "VR")
     MOVE_RE = re.compile(r"Move\s+(\d+)\s*:\s*Proposed\s+(\d+)\s+(\S+)\s+accepted\s+(\d+)\s+(\S+)")
@@ -192,7 +214,7 @@ class InversionInfoParser:
         lines = _text_lines(data).tolist()
         self.info = {}
         for section in (self._parse_monitoring, self._parse_reheating, self._parse_adaptive_timestep,
-                        self._parse_acceptance, self._parse_timing):
+                        self._parse_acceptance, self._parse_timing, self._parse_chains):
             self.info.update(section(lines))
         self._apply_statistical_rules()
 
@@ -257,6 +279,23 @@ class InversionInfoParser:
             i = utils.find_line(lines, label, required=False)
             out[key] = utils.value_before(lines[i], label) if i is not None else numpy.nan
         return out
+
+    def _parse_chains(self, lines):
+        """Nombre de chaînes dans le bloc CHAIN : lignes par itération (1 si pas de bloc)."""
+        marks = [i for i, line in enumerate(lines) if line.lstrip().startswith("CHAIN")]
+        steps = [line.split(maxsplit=1)[0] for line in lines[marks[0] + 1: marks[1]]] if len(marks) > 1 else []
+        return self.chain_info(max(Counter(steps).values(), default=1))
+
+    @staticmethod
+    def chain_info(n_chain, tempering=False, temperatures=None, swap_rate=None):
+        """Clés du dictionnaire qui décrivent les chaînes."""
+        return {
+            'Parallel chains': utils.yes_no(n_chain > 1),
+            'Number of chains': n_chain,
+            'Parallel tempering': utils.yes_no(tempering),
+            'Chain temperatures': [1.0] * n_chain if temperatures is None else temperatures,   # NaN = inconnue
+            'Swap rate': swap_rate or {},                                    # {'0-1': taux...}
+        }
 
     def _apply_statistical_rules(self):
         """Un paramètre de rééchantillonnage n'a de sens que si le move correspondant a été accepté."""
@@ -716,7 +755,14 @@ class TtPredParser:
 # 5. HISTOIRE t(T) (CHAIN)
 # =============================================================================
 class TtHistoryParser:
-    """Bloc 'CHAIN' ... 'CHAIN END' : une ligne par itération, longueur variable."""
+    """Bloc 'CHAIN' ... 'CHAIN END' : une ligne par itération, longueur variable.
+
+    Chaînes parallèles sans tempering : QTQt écrit toutes les chaînes dans ce bloc, une ligne par
+    chaîne à chaque itération (chaîne 0, 1, 2... puis itération suivante). `chain` est donc le rang
+    de la ligne parmi celles de même `step` ; il vaut 0 partout pour une chaîne unique ou avec
+    tempering (seule la chaîne froide est écrite). `iteration` compte les lignes (échantillons),
+    pas les itérations QTQt : utiliser `step` pour ces dernières.
+    """
 
     N_HEAD = 4          # Step, Likelihood, Posterior, nb_point
     ROUND = 2
@@ -726,6 +772,7 @@ class TtHistoryParser:
         self.head = None        # (n_iter, 4)
         self.body = None        # (n_iter, n_point, n_val)
         self.n_val = 0
+        self.chain = None       # (n_iter,)
         if data is not None:
             self.process_file(data)
 
@@ -746,6 +793,7 @@ class TtHistoryParser:
         padded = numpy.full((body.shape[0], n_point * self.n_val), numpy.nan)
         padded[:, :body.shape[1]] = body
         self.head = head
+        self.chain = pandas.Series(head[:, 0]).groupby(head[:, 0]).cumcount().to_numpy()
         self.body = padded.reshape(body.shape[0], n_point, self.n_val)
 
     def to_pandas(self):
@@ -763,6 +811,7 @@ class TtHistoryParser:
             "iteration": it,
             "point": pt,
             "step": self.head[it, 0],
+            "chain": self.chain[it],
             "likelihood": self.head[it, 1],
             "posterior": self.head[it, 2],
             "nb_point": self.head[it, 3],
@@ -777,14 +826,7 @@ class TtHistoryParser:
         df = self.to_pandas()
         if df is None:
             return None
-        per_iteration = ("iteration",)
-        return _dense_dataset(
-            df, ("iteration", "point"),
-            {"iteration": list(range(int(df["iteration"].max()) + 1)),
-             "point": list(range(int(df["point"].max()) + 1))},
-            var_dims={"step": per_iteration, "likelihood": per_iteration,
-                      "posterior": per_iteration, "nb_point": per_iteration},
-        )
+        return _history_dataset(df)
 
 
 # =============================================================================
@@ -1050,3 +1092,311 @@ class ResampleParser:
              "iteration_nb": list(range(self.nb_iteration))},
             var_dims=var_dims,
         )
+
+
+# =============================================================================
+# CHAÎNES PARALLÈLES
+# Contrairement aux autres sorties, _PTchain et _GRchain ne sont pas réécrits à chaque run :
+# QTQt ajoute les runs à la suite tant que le logiciel reste ouvert. Chaque parseur sépare
+# donc les runs (self.runs) ; par défaut on lit le dernier, celui du summary.
+# =============================================================================
+def _per_run(runs, run, build):
+    """Table du run `run` (indice Python, -1 = dernier) ; run=None : tous, avec une colonne 'run'.
+
+    `build(run_record)` renvoie un DataFrame ou None.
+    """
+    if not runs:
+        return None
+    if run is not None:
+        return build(runs[run])
+    frames = []
+    for i, record in enumerate(runs):
+        df = build(record)
+        if df is not None:
+            df.insert(0, "run", i)
+            frames.append(df)
+    return pandas.concat(frames, ignore_index=True) if frames else None
+
+
+# =============================================================================
+# 9. CHAÎNES PARALLÈLES : suivi post burn-in (_GRchain)
+# =============================================================================
+@dataclass(slots=True)
+class GRRunRecord:
+    nb_chain: int
+    values: numpy.ndarray       # (n_iter, nb_chain, 3)
+
+
+class GRChainParser:
+    """Fichier _GRchain, pour chaque run : une ligne avec le nombre de chaînes, puis un bloc par
+    itération conservée (après burn-in), avec une ligne 'n_params likelihood prior' par chaîne
+    (chaîne 0 en premier).
+
+    Une ligne à un seul champ marque donc le début d'un run. Les blocs n'ont pas de numéro :
+    `iteration` commence à 0, comme dans TtHistoryParser. `n_params` = nombre de points t(T)
+    moins 1. Un bloc incomplet (run interrompu) est ignoré.
+    """
+
+    COLUMNS = ("n_params", "likelihood", "prior")
+
+    def __init__(self, *, data=None):
+        self.runs: list[GRRunRecord] = []
+        if data is not None:
+            self.process_file(data)
+
+    @property
+    def nb_run(self):
+        return len(self.runs)
+
+    def process_file(self, data):
+        # data est lu sans en-tête : la 1re ligne est le nombre de chaînes du 1er run
+        lines = _text_lines(data).tolist()
+        if not lines:
+            return
+        starts = [i for i, line in enumerate(lines) if len(line.split()) == 1]
+        if not starts or starts[0] != 0:
+            raise ValueError("GRChainParser: la 1re ligne doit être le nombre de chaînes")
+        for a, b in zip(starts, starts[1:] + [len(lines)]):
+            self._read_run(int(lines[a]), lines[a + 1:b])
+
+    def _read_run(self, nb_chain, lines):
+        block = _float_block(lines, len(self.COLUMNS))
+        n_iter, rest = divmod(len(block), nb_chain)
+        if rest:
+            warnings.warn(f"GRChainParser: bloc incomplet ({rest} ligne(s)) ignoré")
+        if n_iter:
+            values = block[:n_iter * nb_chain].reshape(n_iter, nb_chain, len(self.COLUMNS))
+            self.runs.append(GRRunRecord(nb_chain, values))
+
+    def _table(self, record):
+        it, chain = numpy.indices(record.values.shape[:2]).reshape(2, -1)
+        df = pandas.DataFrame({"iteration": it, "chain": chain})
+        for k, name in enumerate(self.COLUMNS):
+            df[name] = record.values[:, :, k].ravel()
+        df["posterior"] = df.likelihood + df.prior
+        return df
+
+    def to_pandas(self, run: int | None = -1):
+        """Format « à plat » : une ligne par (iteration, chain). run=None : tous les runs."""
+        return _per_run(self.runs, run, self._table)
+
+    def to_xarray(self, run: int = -1):
+        """Un seul run (dernier par défaut) ; attrs 'run' et 'nb_run'."""
+        if not self.runs:
+            return None
+        record = self.runs[run]
+        ds = _dense_dataset(
+            self._table(record), ("iteration", "chain"),
+            {"iteration": list(range(record.values.shape[0])),
+             "chain": list(range(record.nb_chain))},
+        )
+        return ds.assign_attrs(run=run % self.nb_run, nb_run=self.nb_run)
+
+
+# =============================================================================
+# 10. CHAÎNES PARALLÈLES : états complets et échanges (_PTchain)
+# =============================================================================
+@dataclass(slots=True)
+class PTStateRecord:
+    step: int
+    stage: str                  # "step" | "preswap" | "postswap"
+    chain: int
+    n_params: int               # nombre de points t(T) moins 1
+    likelihood: float
+    prior: float
+    path: numpy.ndarray         # (n_params + 1, 3) : time, temp, z (NaN si absent)
+
+
+@dataclass(slots=True)
+class PTSwapRecord:
+    step: int
+    pair: str                   # "0-1", "1-2"...
+    accepted: int               # cumul depuis le début du run
+    attempted: int              # cumul depuis le début du run
+
+
+@dataclass(slots=True)
+class PTRunRecord:
+    temperatures: dict = field(default_factory=dict)      # {chain: temperature}
+    states: list = field(default_factory=list)            # PTStateRecord
+    swaps: list = field(default_factory=list)             # PTSwapRecord
+    last_block: int = 0         # dernière itération annoncée, tous blocs confondus
+    last_step: int = 0          # dernière itération d'un bloc 'Iteration'
+
+    @property
+    def tempering(self):
+        """False : chaînes toutes à la même température, sans échange."""
+        return bool(self.swaps) or any(t != 1.0 for t in self.temperatures.values())
+
+
+class PTChainParser:
+    """Fichier _PTchain (parallel tempering). Machine à états sur trois types de blocs :
+
+        Chain k: temperature = T, ...                 en-tête d'un run (chaînes 1..n-1)
+        === Iteration i  N                            état des chaînes à la fin de l'itération i
+        === PRESWAP / POSTSWAP Iteration i/N ===      états avant / après échange, puis 'Swap rate'
+
+    Ligne d'état : 'it  i  chain  N  n_params  likelihood  prior  (time temp [z]) * (n_params + 1)'.
+
+    Sans tempering, le format est le même avec des températures à 1.000 et sans blocs d'échange.
+
+    Un nouveau run commence à un en-tête qui suit des données, ou, sans en-tête, quand le numéro
+    d'itération revient en arrière.
+
+    La chaîne 0 n'est pas décrite dans l'en-tête : on lui donne la température 1 (chaîne froide).
+    `temperature` est reprise telle quelle du fichier (< 1 = vraisemblance aplatie).
+    """
+
+    COLD_TEMPERATURE = 1.0
+    N_HEAD = 7                  # jetons d'une ligne d'état avant les points
+    RE_CHAIN = re.compile(r"^Chain (\d+): temperature = ([^\s,]+)")
+    RE_BLOCK = re.compile(r"^=== (PRESWAP |POSTSWAP )?Iteration (\d+)")
+    RE_SWAP = re.compile(r"^Swap rate \[(\d+-\d+)\]:\s*(\d+)\s+(\d+)")
+
+    def __init__(self, *, data=None):
+        self.runs: list[PTRunRecord] = []
+        self.step = None
+        self.stage = ""
+        self.n_bad = 0
+        if data is not None:
+            self.process_file(data)
+
+    @property
+    def nb_run(self):
+        return len(self.runs)
+
+    def process_file(self, data):
+        for line in _text_lines(data):
+            self.feed(line)
+        if self.n_bad:
+            warnings.warn(f"PTChainParser: {self.n_bad} ligne(s) d'état incomplète(s) ignorée(s)")
+        self.runs = [r for r in self.runs if r.states]          # en-tête seul : run pas commencé
+        for r in self.runs:
+            r.temperatures.setdefault(0, self.COLD_TEMPERATURE)
+
+    def _current(self):
+        if not self.runs:
+            self._new_run()
+        return self.runs[-1]
+
+    def _new_run(self):
+        self.runs.append(PTRunRecord())
+        return self.runs[-1]
+
+    def feed(self, text: str):
+        text = text.strip()
+        if text.startswith("it\t") or text.startswith("it "):
+            self._on_state(text)
+        elif text.startswith("==="):
+            m = self.RE_BLOCK.match(text)
+            if m:
+                self._on_block((m.group(1) or "step").strip().lower(), int(m.group(2)))
+        elif text.startswith("Chain "):
+            m = self.RE_CHAIN.match(text)
+            if m:
+                run = self._current()
+                if run.states or run.swaps:
+                    run = self._new_run()
+                run.temperatures[int(m.group(1))] = to_float(m.group(2))
+        elif text.startswith("Swap rate"):
+            m = self.RE_SWAP.match(text)
+            if m:
+                self._current().swaps.append(
+                    PTSwapRecord(self.step, m.group(1), int(m.group(2)), int(m.group(3))))
+        # les autres lignes (points initiaux de l'en-tête) ne sont pas lues
+
+    def _on_block(self, stage, step):
+        run = self._current()
+        if step < run.last_block or (stage == "step" and step <= run.last_step):
+            run = self._new_run()
+        self.stage, self.step = stage, step
+        run.last_block = step
+        if stage == "step":
+            run.last_step = step
+
+    def _on_state(self, text):
+        tok = text.split()
+        try:
+            step, chain, n_params = int(tok[1]), int(tok[2]), int(tok[4])
+            # 2 valeurs par point (time, temp) ou 3 (+ z) : déduit de la longueur de la ligne
+            n_val, rest = divmod(len(tok) - self.N_HEAD, n_params + 1)
+            if rest or n_val not in (2, 3):
+                raise ValueError
+            path = numpy.full((n_params + 1, 3), numpy.nan)
+            path[:, :n_val] = numpy.array(tok[self.N_HEAD:], dtype=float).reshape(n_params + 1, n_val)
+        except (IndexError, ValueError, ZeroDivisionError):
+            self.n_bad += 1
+            return
+        self._current().states.append(PTStateRecord(step, self.stage, chain, n_params,
+                                                    to_float(tok[5]), to_float(tok[6]), path))
+
+    def _table(self, run, stage):
+        recs = [r for r in run.states if r.stage == stage]
+        if not recs:
+            return None
+        sizes = numpy.array([len(r.path) for r in recs])
+
+        def repeat(values):
+            return numpy.repeat(numpy.array(values), sizes)
+
+        path = numpy.concatenate([r.path for r in recs])
+        df = pandas.DataFrame({
+            "step": repeat([r.step for r in recs]),
+            "chain": repeat([r.chain for r in recs]),
+            "point": numpy.concatenate([numpy.arange(k) for k in sizes]),
+            "temperature": repeat([run.temperatures.get(r.chain, numpy.nan) for r in recs]),
+            "n_params": repeat([r.n_params for r in recs]),
+            "likelihood": repeat([r.likelihood for r in recs]),
+            "prior": repeat([r.prior for r in recs]),
+            "time": path[:, 0],
+            "temp": path[:, 1],
+            "z": path[:, 2],
+        })
+        df.insert(df.columns.get_loc("prior") + 1, "posterior", df.likelihood + df.prior)
+        if df["z"].isna().all():
+            df = df.drop(columns="z")
+        return _drop_duplicates(df, ["step", "chain", "point"], "PTChainParser")
+
+    @staticmethod
+    def _swap_table(run):
+        if not run.swaps:
+            return None
+        df = pandas.DataFrame([asdict(r) for r in run.swaps])
+        df["rate"] = df.accepted / df.attempted.where(df.attempted > 0)
+        return _drop_duplicates(df, ["step", "pair"], "PTChainParser")
+
+    def to_pandas(self, stage: str = "step", run: int | None = -1):
+        """Format « à plat » : une ligne par (step, chain, point) pour le type de bloc `stage`.
+        run=None : tous les runs."""
+        return _per_run(self.runs, run, lambda r: self._table(r, stage))
+
+    def swaps_to_pandas(self, run: int | None = -1):
+        """Une ligne par (step, pair) : compteurs cumulés de la ligne 'Swap rate'."""
+        return _per_run(self.runs, run, self._swap_table)
+
+    def to_xarray(self, run: int = -1):
+        """Un seul run (dernier par défaut), au même format que TtHistoryParser.to_xarray.
+
+        Une 'iteration' est un état (step, chain), burn-in compris, rangé par step puis chain.
+        Avec tempering, une chaîne de température différente de 1 n'échantillonne pas le posterior :
+        il y vaut NaN (to_pandas garde likelihood + prior).
+
+        attrs : 'run', 'nb_run', 'tempering' (0 / 1), 'temperatures' (une par chaîne),
+        'swap_pairs' et 'swap_rates' (taux au dernier échange ; détail : swaps_to_pandas).
+        """
+        df = self.to_pandas(run=run)
+        if df is None:
+            return None
+        record = self.runs[run]
+        df = df.sort_values(["step", "chain", "point"], ignore_index=True)
+        if record.tempering:
+            df.loc[df.temperature != self.COLD_TEMPERATURE, "posterior"] = numpy.nan
+        df.insert(0, "iteration", df.groupby(["step", "chain"]).ngroup())
+        temperatures = [float(record.temperatures.get(k, numpy.nan)) for k in range(int(df.chain.max()) + 1)]
+        ds = _history_dataset(df.rename(columns={"n_params": "nb_point"}).drop(columns=["temperature", "prior"]))
+
+        swaps = self.swaps_to_pandas(run=run)
+        rates = {} if swaps is None else swaps.dropna(subset=["rate"]).groupby("pair")["rate"].last().to_dict()
+        return ds.assign_attrs(run=run % self.nb_run, nb_run=self.nb_run, tempering=int(record.tempering),
+                               temperatures=temperatures, swap_pairs=list(rates),
+                               swap_rates=[float(v) for v in rates.values()])
