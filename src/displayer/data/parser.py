@@ -1211,8 +1211,8 @@ class PTStateRecord:
 class PTSwapRecord:
     step: int
     pair: str                   # "0-1", "1-2"...
+    attempted: int              # cumul depuis le début du run ('Swap rate [i-j]: tentés acceptés %')
     accepted: int               # cumul depuis le début du run
-    attempted: int              # cumul depuis le début du run
 
 
 @dataclass(slots=True)
@@ -1382,7 +1382,8 @@ class PTChainParser:
         il y vaut NaN (to_pandas garde likelihood + prior).
 
         attrs : 'run', 'nb_run', 'tempering' (0 / 1), 'temperatures' (une par chaîne),
-        'swap_pairs' et 'swap_rates' (taux au dernier échange ; détail : swaps_to_pandas).
+        'swap_pairs' et 'swap_rates' (taux au dernier échange), 'accepted_swap_step' et
+        'accepted_swap_pair' (un élément par échange accepté ; détail : swaps_to_pandas).
         """
         df = self.to_pandas(run=run)
         if df is None:
@@ -1396,7 +1397,13 @@ class PTChainParser:
         ds = _history_dataset(df.rename(columns={"n_params": "nb_point"}).drop(columns=["temperature", "prior"]))
 
         swaps = self.swaps_to_pandas(run=run)
-        rates = {} if swaps is None else swaps.dropna(subset=["rate"]).groupby("pair")["rate"].last().to_dict()
+        rates, done_step, done_pair = {}, [], []
+        if swaps is not None:
+            rates = swaps.dropna(subset=["rate"]).groupby("pair")["rate"].last().to_dict()
+            gained = swaps.groupby("pair")["accepted"].diff().fillna(swaps["accepted"])    # compteurs cumulés
+            done_step = [int(v) for v in swaps.loc[gained > 0, "step"]]
+            done_pair = [str(v) for v in swaps.loc[gained > 0, "pair"]]
         return ds.assign_attrs(run=run % self.nb_run, nb_run=self.nb_run, tempering=int(record.tempering),
                                temperatures=temperatures, swap_pairs=list(rates),
-                               swap_rates=[float(v) for v in rates.values()])
+                               swap_rates=[float(v) for v in rates.values()],
+                               accepted_swap_step=done_step, accepted_swap_pair=done_pair)

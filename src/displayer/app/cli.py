@@ -7,13 +7,14 @@ Created on Mon Oct 13 17:09:44 2025
 
 # general lib
 import os
+from pathlib import Path
 
 # figure lib
 from matplotlib.pyplot import figure
 
 # internal lib
 from displayer.data.datatypes import RInversion
-from displayer.plotting.customfig import InverseFig, ResampleFig
+from displayer.plotting.customfig import InverseFig, ResampleFig, ChainFig
 from displayer.plotting import plotter
 from displayer.core import savers, workers
 
@@ -72,6 +73,17 @@ def process_one_file(filepath, export_paths, figure_param, *, color_list=None, s
         resample_figure.plot_resample(data_inversion.resample, data_inversion.samples_list)
         resample_figure.canvas.draw()
         
+    # FIGURE DES CHAÎNES PARALLÈLES (seulement s'il y a plusieurs chaînes à comparer)
+    several_chains = len(set(data_inversion.tT_history["chain"].values)) > 1
+    if several_chains:
+        chain_figure = figure(FigureClass=ChainFig)
+        chain_figure.plot_chains(data_inversion.tT_history, data_inversion.tT_pred, data_inversion.constrain,
+                                 pt_chain=data_inversion.pt_chain,
+                                 sample_list=data_inversion.samples_list,
+                                 parameters=figure_param)
+        chain_figure.add_chain_information(data_inversion.info_list)
+        chain_figure.canvas.draw()
+        
     # EXPORT FIGURE
     if figure_param['fig_format'] != '':
         #displayer_figure.canvas.setFixedWidth(1680)
@@ -80,6 +92,10 @@ def process_one_file(filepath, export_paths, figure_param, *, color_list=None, s
         displayer_figure.figure.savefig(export_paths[0], bbox_inches='tight')
         if data_inversion.resample is not None:
             resample_figure.figure.savefig(export_paths[1], bbox_inches='tight')
+        if several_chains:      # <nom>_resample -> <nom>_chains
+            other = Path(export_paths[1])
+            chain_path = other.with_name(other.stem.removesuffix('resample') + 'chains' + other.suffix)
+            chain_figure.savefig(chain_path, bbox_inches='tight')
         
     # EXPORT DATA
     if figure_param['tab_format'] != '':

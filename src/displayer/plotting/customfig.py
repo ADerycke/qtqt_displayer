@@ -7,12 +7,15 @@ Created on Wed Oct 29 11:30:48 2025
 
 
 #import basic lib
+import warnings
+
 import numpy
 
 #for plotting 
 from matplotlib.gridspec import GridSpec
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
+from matplotlib.lines import Line2D
 from matplotlib.pyplot import rcParams
 
 
@@ -255,18 +258,30 @@ class ResampleFig(Figure):
 
 
 class ChainFig(Figure):
+    """Figure annexe des chaînes parallèles :
+        - le likelihood de toutes les chaînes (burn-in compris) avec les échanges acceptés ;
+        - un bandeau d'information (add_chain_information) ;
+        - un graphique t(T) par chaîne, axes du temps partagés, chemins ordonnés par itération,
+          avec une même échelle de couleur.
+    La taille suit le nombre de chaînes (update_size, aussi destiné à l'interface graphique).
+    """
+    
+    WIDTH = 10              # pouces
+    HEIGHT_LIKE = 3
+    HEIGHT_INFO = 1         # minimum ; grandit avec le nombre de taux d'échange (info_height)
+    HEIGHT_CHAIN = 3
+    SPINE_COLOR = '0.65'    # bords haut et bas des graphiques t(T)
+    
+    # utilisés quand `parameters` ne les donne pas
+    DEFAULTS = {'chemin': 'all', 'hist_color': 'Likelihood', 'colormap': 'viridis_r', 'gradiant': 30,
+                'time_min': 0, 'time_max': -1, 'temp_min': 0, 'temp_max': -1, 'main_sample': 'all'}
     
     def __init__(self, *args, num_chain=2, font_size=11, **kwargs):
-        self.num_chain = num_chain
-        self.num_graphs = num_chain + 1
-        super().__init__(figsize=(10, self.num_graphs * 3))
-        
-        self.set_chart_parameters()
-        #self.tight_layout()
-        
-        
+        super().__init__(figsize=(self.WIDTH, self.HEIGHT_LIKE + self.info_height(num_chain)
+                                  + num_chain * self.HEIGHT_CHAIN),
+                         layout='constrained')      # reste lisible quand le canvas est redimensionné
         self.font_size = font_size
-
+        self.update_size(num_chain)
     
     def set_chart_parameters(self, *, font_size = 11):
         params = {
@@ -286,17 +301,90 @@ class ChainFig(Figure):
                  }
         rcParams.update(params)
         
+    @classmethod
+    def info_height(cls, num_chain):
+        """Hauteur du bandeau d'information (pouces) : une ligne par paire de chaînes voisines."""
+        return max(cls.HEIGHT_INFO, 0.55 + 0.22 * (num_chain - 1))
+    
     def update_size(self, num_chain):
+        """Reconstruit les graphiques (vides) et la taille de la figure pour `num_chain` chaînes."""
         self.num_chain = num_chain
         self.num_graphs = num_chain + 1
         self.clf()
         
-        self.set_chart_parameters()
-        #self.tight_layout()
+        self.set_chart_parameters(font_size=self.font_size)
+        heights = [self.HEIGHT_LIKE, self.info_height(num_chain)] + [self.HEIGHT_CHAIN] * num_chain
+        self.set_size_inches(self.WIDTH, sum(heights), forward=True)
         
-        self.set_size_inches(10, self.num_graphs * 3, forward=True)
-        self.axs = self.subplots(self.num_graphs, 1, sharex=True)
+        # 2e colonne : échelle de couleur commune aux graphiques t(T)
+        structure = GridSpec(len(heights), 2, figure=self, width_ratios=[1, 0.025], height_ratios=heights)
+        self.subplot_like = self.add_subplot(structure[0, 0])
+        self.subplot_chain_parameters = self.add_subplot(structure[1, 0])
+        plotter.layout_informations(self.subplot_chain_parameters)
+        self.subplot_history = []
+        for i in range(num_chain):
+            shared = self.subplot_history[0] if i else None
+            self.subplot_history.append(self.add_subplot(structure[i + 2, 0], sharex=shared))
+        self.subplot_history_bis = [axe.twinx() for axe in self.subplot_history]
+        for axe in self.subplot_history_bis:        # requis par plot_histoire, mais pas d'échelle Depth ici
+            axe.set_visible(False)
+        self.subplot_hist_legen = self.add_subplot(structure[2:, 1])
+        self.axs = [self.subplot_like] + self.subplot_history
         
-                
-    def plot_resample(self, resample, sample_list):
-        """resample : Dataset (sample, he, iteration_nb) produit par ResampleParser."""
+    def add_chain_information(self, *args, **kwargs):
+        """À appeler après plot_chains, qui peut reconstruire la figure (update_size)."""
+        plotter.add_chain_information(self.subplot_chain_parameters, *args, **kwargs)
+        
+    def plot_chains(self, tT_history, tT_pred, constrain, *, pt_chain=None, sample_list=None, parameters=None):
+        """tT_history : chemins après burn-in de toutes les chaînes ; pt_chain : idem avec le burn-in
+        et les échanges (None sans fichier _PTchain). parameters : le même dict que pour la figure
+        principale (chemin 'all-downscale', hist_color, colormap, limites t(T), gradiant)."""
+        
+        param = dict(self.DEFAULTS, **(parameters or {}))
+        chains = [int(k) for k in numpy.unique(tT_history["chain"].values)]
+        if len(chains) != self.num_chain:
+            self.update_size(len(chains))
+        
+        history = tT_history if pt_chain is None else pt_chain
+        temperatures = history.attrs.get("temperatures", ())
+        plotter.plot_chain_likelihood(self.subplot_like, history,
+                                      burn_in_end=tT_history["step"].values.min())
+        
+        # une seule échelle de couleur : likelihood si une des chaînes n'a pas de posterior
+        color = param['hist_color']
+        with_post = {k: plotter.has_posterior(tT_history, k) for k in chains}
+        if 'Post' in color and not all(with_post.values()):
+            warnings.warn("Chaînes sans posterior : les chemins des chaînes sont colorés par la likelihood")
+            color = 'Likelihood'
+        values = tT_history['posterior' if 'Post' in color else 'likelihood'].values
+        
+        # mêmes limites pour toutes les chaînes
+        limits = {key: param[key] for key in ('time_min', 'time_max', 'temp_min', 'temp_max')}
+        for key, variable in (('time_max', 'time'), ('temp_max', 'temp')):
+            if limits[key] == -1:
+                limits[key] = float(numpy.nanmax(tT_history[variable].values)) * 1.05
+        
+        options = dict(param, **limits, hist_color=color, classement='Iteration', predicted_paths=[],
+                       chemin='all-downscale' if 'downscale' in param['chemin'] else 'all')
+        for axe, axe_bis, k in zip(self.subplot_history, self.subplot_history_bis, chains):
+            plotter.plot_histoire([self, axe, axe_bis, self.subplot_hist_legen], tT_history, tT_pred, constrain,
+                                  sample_list=sample_list, legend=False,
+                                  color_range=(numpy.nanmin(values), numpy.nanmax(values)),
+                                  parameters=dict(options, chain=k))
+            line_color, style = plotter.chain_style(k)
+            label = plotter.chain_label(k, temperatures) + ('' if with_post[k] else ' - no posterior')
+            axe.legend(handles=[Line2D([], [], color=line_color, linestyle=style, linewidth=2, label=label)],
+                       loc='upper left', bbox_to_anchor=(0, 1), frameon=True, fontsize='small')
+        
+        # temps gradué en haut du 1er graphique et en bas du dernier
+        for axe in self.subplot_history:
+            axe.tick_params(axis='x', which='both', top=True, bottom=True, labeltop=False, labelbottom=False,
+                            color=self.SPINE_COLOR)
+            for side in ('top', 'bottom'):
+                axe.spines[side].set_visible(True)
+                axe.spines[side].set_color(self.SPINE_COLOR)
+        first, last = self.subplot_history[0], self.subplot_history[-1]
+        first.tick_params(axis='x', labeltop=True)
+        first.set_xlabel('Time [Ma]')
+        first.xaxis.set_label_position('top')
+        last.tick_params(axis='x', labelbottom=True)

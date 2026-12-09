@@ -42,7 +42,8 @@ class RInversion:
     pt_chain        iteration, point                         PTChainParser       (_PTchain)
 
     `pt_chain` a le format de `tT_history`, burn-in compris. Quand il correspond au summary,
-    `tT_history` en est tiré (toutes les chaînes, itérations du summary seulement).
+    `tT_history` en est tiré (toutes les chaînes, itérations du summary seulement) ; sinon
+    `pt_chain` vaut None.
 
     `info_list` (dict), `samples_list` et `color_list` gardent leur nom et leur rôle.
     """
@@ -216,6 +217,9 @@ class RInversion:
         for ok, suffix in ((gr_ok, self.GRCHAIN_SUFFIX), (pt_ok, self.PTCHAIN_SUFFIX)):
             if ok is False:
                 warnings.warn(f"{suffix} : le dernier run ne correspond pas au summary")
+
+        if pt_ok is False:
+            self.pt_chain = None                    # autre run : à ne pas afficher
 
         if gr_ok:       # _GRchain n'a pas de numéro d'itération : on reprend ceux du summary
             self.gr_chain = self.gr_chain.assign(step=("iteration", kept))

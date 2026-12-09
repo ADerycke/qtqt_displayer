@@ -10,7 +10,7 @@ from matplotlib.ticker import FuncFormatter, MultipleLocator
 from matplotlib.lines import Line2D
 from matplotlib.collections import LineCollection
 from matplotlib.patches import Rectangle, Patch
-from matplotlib.colors import LinearSegmentedColormap, to_rgba
+from matplotlib.colors import LinearSegmentedColormap, Normalize, to_rgba
 
 from scipy.interpolate import UnivariateSpline
 from pyrolite.util.time import Timescale
@@ -158,6 +158,67 @@ def layout_iteration(plot_list, *, total_time = 'total time', like_color = 'red'
     plot_post.yaxis.set_tick_params(which='major' ,direction='inout',length=5 ,width=1 ,color='black' ,labelcolor='black' ,left=True ,right=False  )
     plot_post.yaxis.set_tick_params(which='minor' ,direction='in',length=2 ,width=0.5 ,color='black' ,labelcolor='black' ,left=True ,right=False  )
 
+
+
+# === FIG : plot_chain_likelihood(history) === likelihood de toutes les chaînes (figure des chaînes)
+
+# palette Okabe-Ito (lisible par les daltoniens), sans le jaune, trop pâle sur fond blanc
+CHAIN_COLORS = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#56B4E9', '#D55E00', '#000000']
+
+def chain_style(chain):
+    """(couleur, type de trait) d'une chaîne : 7 couleurs, puis les mêmes en tirets."""
+    return CHAIN_COLORS[chain % len(CHAIN_COLORS)], ('-', '--', ':')[chain // len(CHAIN_COLORS) % 3]
+
+
+def chain_label(chain, temperatures=()):
+    if chain < len(temperatures) and numpy.isfinite(temperatures[chain]):
+        return f"chain {chain} (T = {temperatures[chain]:.3f})"
+    return f"chain {chain}"
+
+
+def plot_chain_likelihood(plot_like, history, *, burn_in_end=None):
+    """history : Dataset (iteration, point) avec toutes les chaînes (pt_chain, ou tT_history sans
+    _PTchain). burn_in_end : première itération après le burn-in. Les échanges entre chaînes
+    ne sont pas tracés (un tous les 100 itérations : illisible sur les longs runs).
+    Avec tempering, la chaîne 0 (principale) est tracée plus épaisse, par-dessus les autres."""
+    
+    plot_like.clear()
+    chain = history["chain"].values.astype(int)
+    step = history["step"].values
+    likelihood = history["likelihood"].values
+    temperatures = history.attrs.get("temperatures", ())
+    
+    for k in (int(v) for v in numpy.unique(chain)):
+        rows = numpy.flatnonzero(chain == k)
+        rows = rows[numpy.argsort(step[rows], kind="stable")]
+        color, style = chain_style(k)
+        main = k == 0 and bool(history.attrs.get("tempering", 0))
+        plot_like.plot(step[rows], likelihood[rows], color=color, linestyle=style, linewidth=2 if main else 0.8,
+                       label=chain_label(k, temperatures), zorder=3 - 0.01 * k)     # chaîne 0 au-dessus
+    
+    if burn_in_end is not None and step.min() < burn_in_end:
+        plot_like.axvspan(step.min(), burn_in_end - 0.5, color='0.5', alpha=0.12, linewidth=0,
+                          zorder=0, label='burn-in')
+    
+    layout_chain_likelihood(plot_like)
+
+
+def layout_chain_likelihood(plot_like):
+    
+    plot_like.set_ylabel('likelihood')
+    plot_like.set_xlabel('iteration')
+    plot_like.xaxis.set_label_position('top')
+    plot_like.xaxis.set_major_formatter(FuncFormatter(lambda x, p: '{:,}'.format(int(x)).replace(",", " ")))
+    for axis, sides in ((plot_like.xaxis, ('top', 'bottom')), (plot_like.yaxis, ('left', 'right'))):
+        both = {side: True for side in sides}
+        axis.set_tick_params(which='major', direction='inout', length=5, width=1, color='black', **both)
+        axis.set_tick_params(which='minor', direction='in', length=2, width=0.5, color='black', **both)
+    plot_like.tick_params(labeltop=True, labelbottom=False)
+    
+    handles, labels = plot_like.get_legend_handles_labels()
+    if handles:
+        plot_like.legend(handles, labels, loc='upper center', bbox_to_anchor=(0.5, -0.02),
+                         ncols=min(len(handles), 3), frameon=False, fontsize='small')
 
 
 # === FIG : plot_pred_ages(He, FT, sample_list) ===
@@ -367,6 +428,7 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
                   predicted_path = ['Max Like', 'Max Post', 'Expected'], main_sample = 0,
                   constante=[0], colormap=[''],
                   chain=-1,
+                  color_range=None, legend=True,
                   
                   parameters=None,
                   ):
@@ -375,7 +437,9 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
 
     chain : chaîne dont on trace les chemins explorés (history 'all...') ; -1 (défaut) : chaîne 0
     avec tempering, sinon celle de likelihood maximale. Les chemins prédits (tT_pred), les
-    enveloppes et la heatmap sont calculés par QTQt et ne sont pas filtrés."""
+    enveloppes et la heatmap sont calculés par QTQt et ne sont pas filtrés.
+    color_range : (min, max) de l'échelle de couleur des chemins, pour comparer plusieurs graphiques.
+    legend : False pour ne pas afficher la légende des chemins prédits et des boîtes."""
     
     # == detail graph ==
     custom_fig = plot_list[0]
@@ -570,9 +634,11 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
 
     # == Plot exploration t(T) paths 
     if 'all' in history: #all paths
+        norm = None if color_range is None else Normalize(*color_range)
         if isinstance(tqdm_stream, str): #case for no interface
             t_T_path_graph = LineCollection(data_tT_plot,
                                             cmap=cmap,
+                                            norm=norm,
                                             array=data_color,
                                             linewidths=0.01,
                                             linestyles='solid',
@@ -581,6 +647,7 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
             from tqdm import tqdm
             t_T_path_graph = LineCollection(tqdm(data_tT_plot, file=tqdm_stream),
                                             cmap=cmap,
+                                            norm=norm,
                                             array=data_color,
                                             linewidths=0.01,
                                             linestyles='solid',
@@ -684,10 +751,10 @@ def plot_histoire(plot_list, tT_history, tT_pred, constrain, *,
     tempe_major, tempe_minor = utils.get_scale(y_max - y_min)
     depth_major, depth_minor = utils.get_scale((y_max-surface_t)/gradiant - (y_min-surface_t)/gradiant)
     
-    layout_history(plot_list, gradiant=gradiant, tick_pos=(time_major, time_minor, tempe_major, tempe_minor, depth_major, depth_minor), history = history)
+    layout_history(plot_list, gradiant=gradiant, tick_pos=(time_major, time_minor, tempe_major, tempe_minor, depth_major, depth_minor), history = history, legend = legend)
 
     
-def layout_history(plot_list, *, gradiant=30, tick_pos = (-1,-1,-1,-1,-1,-1), history = "none"):
+def layout_history(plot_list, *, gradiant=30, tick_pos = (-1,-1,-1,-1,-1,-1), history = "none", legend = True):
     
     # == detail graph ==
     custom_fig = plot_list[0]
@@ -761,6 +828,8 @@ def layout_history(plot_list, *, gradiant=30, tick_pos = (-1,-1,-1,-1,-1,-1), hi
     # == init legend ==
     plot_history.patch.set_alpha(0)
     #plot_hist_legen.set_visible(False)
+    if not legend:
+        return
 
     legend_elements = [Patch(facecolor='white', edgecolor='grey',alpha= 1, linestyle= '--', linewidth = 0.5, label="exploration box"),
                        Patch(facecolor='white', edgecolor='black',alpha= 1, linestyle= '-', linewidth = 1, label="constrain box"),
@@ -909,6 +978,53 @@ def add_hist_information(plot_hist_parameters, parameters):
             t.set_color("grey")
 
 
+# === FIG : bandeau d'information de la figure des chaînes (même style qu'add_hist_information)
+
+def add_chain_information(plot_chain_parameters, parameters, convergence=None):
+    """parameters : info_list de l'inversion. convergence : lignes de texte à afficher dans la
+    colonne 'Convergence' (pas encore calculée). Une ligne par taux d'acceptation d'échange."""
+    
+    plot_chain_parameters.clear()
+    layout_informations(plot_chain_parameters)
+    swaps = parameters.get('Swap rate', {})
+    
+    columns = [
+        ['Chains :',
+         'number = ' + str(parameters.get('Number of chains', '?')),
+         'parallel tempering = ' + str(parameters.get('Parallel tempering', '?'))],
+        ['Swap acceptance :'] + ([f'{pair} = {rate:.0%}' for pair, rate in swaps.items()] or ['no swap']),
+        ['Convergence :'] + list(convergence or ['not computed yet']),
+        ]
+    
+    # la légende se remplit colonne par colonne : toutes doivent avoir la même longueur
+    n_row = max(len(column) for column in columns)
+    legend_str = [text for column in columns for text in column + [''] * (n_row - len(column))]
+    legend_elements = [Line2D([], [], color='none', label=text) for text in legend_str]
+    
+    leg = plot_chain_parameters.legend(
+        handles=legend_elements,
+        loc='center left',
+        bbox_to_anchor=(0, 0.5),
+        ncol=len(columns),
+        edgecolor="steelblue",
+        facecolor='whitesmoke',
+        handlelength=0,
+        handletextpad=0,
+        borderaxespad=0,
+        fontsize='medium',
+        frameon=True,
+        )
+    
+    for t in leg.get_texts():
+        txt = t.get_text()
+        t.set_fontsize(t.get_fontsize() - 1)
+        if ":" in txt:
+            t.set_fontweight("bold")
+        if "no" in txt.split() or txt.endswith("= no"):
+            t.set_fontstyle("italic")
+            t.set_color("grey")
+
+
 def add_plotted_information(plot_plot_parameters, inversion_param):
     
     #built the legend data
@@ -926,7 +1042,7 @@ def add_plotted_information(plot_plot_parameters, inversion_param):
          legend_str.append(
              't(T) representation = paths envelop'
              )
-    elif inversion_param['chemin'] == "all":
+    elif 'all' in inversion_param['chemin']:
         legend_str.append(
             't(T) coloration = ' + str(inversion_param['hist_color'])
             )
