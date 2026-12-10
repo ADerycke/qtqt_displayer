@@ -16,7 +16,7 @@ from matplotlib.pyplot import figure
 from displayer.data.datatypes import RInversion
 from displayer.plotting.customfig import InverseFig, ResampleFig, ChainFig
 from displayer.plotting import plotter
-from displayer.core import savers, workers
+from displayer.core import savers
 
 
 # GENERAL FUNCTION TO PROCESS FILES
@@ -85,10 +85,7 @@ def process_one_file(filepath, export_paths, figure_param, *, color_list=None, s
         chain_figure.canvas.draw()
         
     # EXPORT FIGURE
-    if figure_param['fig_format'] != '':
-        #displayer_figure.canvas.setFixedWidth(1680)
-        #displayer_figure.canvas.setFixedHeight(500)
-        
+    if figure_param['fig_format'] != '':       
         displayer_figure.figure.savefig(export_paths[0], bbox_inches='tight')
         if data_inversion.resample is not None:
             resample_figure.figure.savefig(export_paths[1], bbox_inches='tight')
@@ -99,8 +96,11 @@ def process_one_file(filepath, export_paths, figure_param, *, color_list=None, s
         
     # EXPORT DATA
     if figure_param['tab_format'] != '':
-        workers.export_age(data_inversion,filepath= export_paths[2])
-        workers.export_length(data_inversion,filepath= export_paths[3])
+        # list of possible export type :"ages" 'FT and He ages, "lengths" 'FT lengths, "paths" 'predicted t(T) paths
+        data_inversion.export(["ages", "lengths", "paths"],
+                              folder=Path(export_paths[2]).parent,
+                              name="" if figure_param['grp_export'] else Path(filepath).stem,
+                              file_format=figure_param['tab_format'])
     
     
     return data_inversion.color_list, data_inversion.samples_list
@@ -113,11 +113,11 @@ if __name__ == "__main__":
         
         # EXPORT PARAMETERS
         # allow you to select output folder with navigation window (available only for gui displayer):
-        'auto_save_path' : False, # True, False
+        'auto_save_path' : True, # True, False
         # put all exported files in a folder name after the inversion run:
         'grp_export' : False, # True, False
         # format for the exported data (empty = no export) :
-        'tab_format' : '', # '', '.csv', '.xlsx'
+        'tab_format' : '.xlsx', # '', '.csv', '.xlsx'
         # format for the exported image (empty = no export) :
         'fig_format': '', # '', ".png", ".pdf", ".svg",
         

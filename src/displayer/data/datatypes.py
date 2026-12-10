@@ -15,7 +15,7 @@ from pandas import read_csv
 from os import path
 
 #internal lib
-from . import utils, parser
+from . import utils, parser, export
 
 class RInversion:
     """Résultat d'une inversion QTQt : un fichier summary, plus les fichiers optionnels
@@ -57,6 +57,7 @@ class RInversion:
 
     def __init__(self, *, data=None, filepath=None, samples_list=None, color_list=None):
 
+        self.filepath = None            # fichier summary, sert à nommer les exports
         self.info_list = {}
         # samples_list / color_list peuvent être partagés entre plusieurs inversions
         self.samples_list = samples_list
@@ -107,6 +108,7 @@ class RInversion:
     def process_file(self, filepath):
         """Lit les fichiers puis remplit toutes les tables."""
 
+        self.filepath = filepath
         summary, tto_fix, hierarchical = self.read_files(filepath)
         file_name = path.splitext(filepath)[0]
 
@@ -237,16 +239,33 @@ class RInversion:
             self.info_list.update(parser.InversionInfoParser.chain_info(n_chain, tempering, temperatures))
 
     # ------------------------------------------------------------------
+    # export
+    # ------------------------------------------------------------------
+    def export(self, tables=("ages", "lengths"), *, folder=None, name=None, file_format=".csv"):
+        """Écrit les tableaux demandés (voir export.TABLES) ; retourne {table: chemin}.
+
+        Par défaut à côté du fichier summary, sous le nom <summary>_<table>.csv.
+        """
+        if self.filepath is None and (folder is None or name is None):
+            raise ValueError("Pas de fichier summary connu : préciser folder et name")
+        source = None if self.filepath is None else Path(self.filepath)
+        return export.export_tables(self, tables,
+                                    source.parent if folder is None else folder,
+                                    source.stem if name is None else name,
+                                    file_format=file_format)
+
+    # ------------------------------------------------------------------
     # échange de données (ex. entre un thread de calcul et l'interface)
     # ------------------------------------------------------------------
     def to_dict(self):
         """Toutes les données dans un dict, relisible par update_data()."""
-        data = {'info_list': self.info_list, 'samples_list': self.samples_list, 'color_list': self.color_list}
+        data = {'filepath': self.filepath, 'info_list': self.info_list, 'samples_list': self.samples_list, 'color_list': self.color_list}
         data.update({name: getattr(self, name) for name in self.TABLES})
         return data
 
     def update_data(self, data):
 
+        self.filepath = data.get('filepath')
         self.info_list = data['info_list']
         self.samples_list = data['samples_list']
         self.color_list = data['color_list']

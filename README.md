@@ -19,6 +19,11 @@ It provides both a graphical user interface (GUI) and a command-line mode to exp
 
 ## VERSION - UP DATE
 
+* 1.1.2 : update export protocol
+    - update export method to work with new dataxarray formating
+    - move export function to export.py
+    - intergrate export in Class RInversion()
+
 * 1.1.1 : integrate multichain Fig
     - create a new parser and figure for the multichain inversion
     - update the minimal version of matplotlib
