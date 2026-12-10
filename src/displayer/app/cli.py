@@ -113,7 +113,7 @@ if __name__ == "__main__":
         
         # EXPORT PARAMETERS
         # allow you to select output folder with navigation window (available only for gui displayer):
-        'auto_save_path' : True, # True, False
+        'auto_save_path' : False, # True, False
         # put all exported files in a folder name after the inversion run:
         'grp_export' : False, # True, False
         # format for the exported data (empty = no export) :
@@ -123,7 +123,7 @@ if __name__ == "__main__":
         
         # t(T) paths display options :
         #type of representation
-        'chemin' : 'all-downscale', # 'no', 'all', 'all-downscale', 'heatmap', 'simple'
+        'chemin' : 'heatmap', # 'no', 'all', 'all-downscale', 'heatmap', 'simple'
         #color and order
         'hist_color' : "Likelihood", # "Posterior"
         'colormap' : 'viridis_r', # 'viridis_r', 'cividis_r', 'jet', 'QTQt_old',...

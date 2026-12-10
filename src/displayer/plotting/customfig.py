@@ -259,7 +259,8 @@ class ResampleFig(Figure):
 
 class ChainFig(Figure):
     """Figure annexe des chaînes parallèles :
-        - le likelihood de toutes les chaînes (burn-in compris) avec les échanges acceptés ;
+        - la likelihood de toutes les chaînes en deux graphiques (burn-in | suite), de largeurs
+          proportionnelles au nombre d'itérations ;
         - un bandeau d'information (add_chain_information) ;
         - un graphique t(T) par chaîne, axes du temps partagés, chemins ordonnés par itération,
           avec une même échelle de couleur.
@@ -271,14 +272,15 @@ class ChainFig(Figure):
     HEIGHT_INFO = 1         # minimum ; grandit avec le nombre de taux d'échange (info_height)
     HEIGHT_CHAIN = 3
     SPINE_COLOR = '0.65'    # bords haut et bas des graphiques t(T)
+    LIKE_GAP = 0.03         # espace entre les deux graphiques de likelihood (part des itérations)
     
     # utilisés quand `parameters` ne les donne pas
     DEFAULTS = {'chemin': 'all', 'hist_color': 'Likelihood', 'colormap': 'viridis_r', 'gradiant': 30,
                 'time_min': 0, 'time_max': -1, 'temp_min': 0, 'temp_max': -1, 'main_sample': 'all'}
     
     def __init__(self, *args, num_chain=2, font_size=11, **kwargs):
-        super().__init__(figsize=(self.WIDTH, self.HEIGHT_LIKE + self.info_height(num_chain)
-                                  + num_chain * self.HEIGHT_CHAIN),
+        super().__init__(figsize=(self.WIDTH, self.HEIGHT_LIKE + self.legend_height(num_chain)
+                                  + self.info_height(num_chain) + num_chain * self.HEIGHT_CHAIN),
                          layout='constrained')      # reste lisible quand le canvas est redimensionné
         self.font_size = font_size
         self.update_size(num_chain)
@@ -306,6 +308,11 @@ class ChainFig(Figure):
         """Hauteur du bandeau d'information (pouces) : une ligne par paire de chaînes voisines."""
         return max(cls.HEIGHT_INFO, 0.55 + 0.22 * (num_chain - 1))
     
+    @staticmethod
+    def legend_height(num_chain):
+        """Hauteur de la légende des chaînes (pouces) : 3 chaînes par ligne."""
+        return 0.12 + 0.2 * -(-num_chain // 3)
+    
     def update_size(self, num_chain):
         """Reconstruit les graphiques (vides) et la taille de la figure pour `num_chain` chaînes."""
         self.num_chain = num_chain
@@ -313,24 +320,40 @@ class ChainFig(Figure):
         self.clf()
         
         self.set_chart_parameters(font_size=self.font_size)
-        heights = [self.HEIGHT_LIKE, self.info_height(num_chain)] + [self.HEIGHT_CHAIN] * num_chain
+        heights = [self.HEIGHT_LIKE, self.legend_height(num_chain), self.info_height(num_chain)] \
+            + [self.HEIGHT_CHAIN] * num_chain
         self.set_size_inches(self.WIDTH, sum(heights), forward=True)
         
         # 2e colonne : échelle de couleur commune aux graphiques t(T)
         structure = GridSpec(len(heights), 2, figure=self, width_ratios=[1, 0.025], height_ratios=heights)
-        self.subplot_like = self.add_subplot(structure[0, 0])
-        self.subplot_chain_parameters = self.add_subplot(structure[1, 0])
+
+        # likelihood en deux graphiques côte à côte (burn-in | suite) séparés par un espace ; leurs
+        # largeurs suivent le nombre d'itérations (set_likelihood_widths). Dessous, une ligne sans
+        # axes visibles porte la légende des chaînes.
+        self.subplot_like_legend = self.add_subplot(structure[1, 0])
+        self.subplot_like_legend.axis('off')
+        self.like_grid = structure[0, 0].subgridspec(1, 3, width_ratios=[1, self.LIKE_GAP, 1], wspace=0)
+        self.subplot_like = [self.add_subplot(self.like_grid[0, 0]), self.add_subplot(self.like_grid[0, 2])]
+        self.subplot_chain_parameters = self.add_subplot(structure[2, 0])
         plotter.layout_informations(self.subplot_chain_parameters)
         self.subplot_history = []
         for i in range(num_chain):
             shared = self.subplot_history[0] if i else None
-            self.subplot_history.append(self.add_subplot(structure[i + 2, 0], sharex=shared))
+            self.subplot_history.append(self.add_subplot(structure[i + 3, 0], sharex=shared))
         self.subplot_history_bis = [axe.twinx() for axe in self.subplot_history]
         for axe in self.subplot_history_bis:        # requis par plot_histoire, mais pas d'échelle Depth ici
             axe.set_visible(False)
-        self.subplot_hist_legen = self.add_subplot(structure[2:, 1])
-        self.axs = [self.subplot_like] + self.subplot_history
-        
+        self.subplot_hist_legen = self.add_subplot(structure[3:, 1])
+        self.axs = self.subplot_like + self.subplot_history
+
+    def set_likelihood_widths(self, n_burn=None, n_post=1):
+        """Largeur des deux graphiques de likelihood proportionnelle à leur nombre d'itérations
+        (n_burn None ou 0 : pas de burn-in, le graphique de gauche et l'espace disparaissent)."""
+        if not n_burn:
+            self.like_grid.set_width_ratios([1e-3, 1e-3, 1])
+        else:
+            self.like_grid.set_width_ratios([n_burn, self.LIKE_GAP * (n_burn + n_post), n_post])
+
     def add_chain_information(self, *args, **kwargs):
         """À appeler après plot_chains, qui peut reconstruire la figure (update_size)."""
         plotter.add_chain_information(self.subplot_chain_parameters, *args, **kwargs)
@@ -347,8 +370,11 @@ class ChainFig(Figure):
         
         history = tT_history if pt_chain is None else pt_chain
         temperatures = history.attrs.get("temperatures", ())
-        plotter.plot_chain_likelihood(self.subplot_like, history,
-                                      burn_in_end=tT_history["step"].values.min())
+        burn_in_end = tT_history["step"].values.min()
+        plotter.plot_chain_likelihood(*self.subplot_like, history, burn_in_end=burn_in_end,
+                                      plot_legend=self.subplot_like_legend)
+        burn, post = (numpy.diff(axe.get_xlim())[0] for axe in self.subplot_like)
+        self.set_likelihood_widths(burn if self.subplot_like[0].get_visible() else None, post)
         
         # une seule échelle de couleur : likelihood si une des chaînes n'a pas de posterior
         color = param['hist_color']

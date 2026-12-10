@@ -176,49 +176,85 @@ def chain_label(chain, temperatures=()):
     return f"chain {chain}"
 
 
-def plot_chain_likelihood(plot_like, history, *, burn_in_end=None):
-    """history : Dataset (iteration, point) avec toutes les chaînes (pt_chain, ou tT_history sans
-    _PTchain). burn_in_end : première itération après le burn-in. Les échanges entre chaînes
-    ne sont pas tracés (un tous les 100 itérations : illisible sur les longs runs).
-    Avec tempering, la chaîne 0 (principale) est tracée plus épaisse, par-dessus les autres."""
-    
-    plot_like.clear()
+def plot_chain_likelihood(plot_burn, plot_post, history, *, burn_in_end=None, plot_legend=None):
+    """Likelihood de toutes les chaînes, en deux graphiques aux échelles Y indépendantes :
+    le burn-in (plot_burn) et la suite (plot_post), car leurs variations sont très différentes.
+    Les limites en X se touchent : leur écart est le nombre d'itérations de chaque partie.
+
+    history : Dataset (iteration, point) avec toutes les chaînes (pt_chain, ou tT_history sans
+    _PTchain). burn_in_end : première itération après le burn-in (None : pas de burn-in, plot_burn
+    est alors masqué). plot_legend : axe réservé à la légende (par défaut, sous plot_post).
+    Les échanges entre chaînes ne sont pas tracés (un tous les 100 itérations : illisible sur les
+    longs runs). Avec tempering, la chaîne 0 (principale) est plus épaisse, par-dessus les autres."""
+
+    for axe in (plot_burn, plot_post):
+        axe.clear()
     chain = history["chain"].values.astype(int)
     step = history["step"].values
     likelihood = history["likelihood"].values
     temperatures = history.attrs.get("temperatures", ())
-    
+
+    has_burn = burn_in_end is not None and step.min() < burn_in_end
+    cut = burn_in_end if has_burn else step.min()           # première itération du 2e graphique
+
     for k in (int(v) for v in numpy.unique(chain)):
         rows = numpy.flatnonzero(chain == k)
         rows = rows[numpy.argsort(step[rows], kind="stable")]
+        x, y = step[rows], likelihood[rows]
         color, style = chain_style(k)
         main = k == 0 and bool(history.attrs.get("tempering", 0))
-        plot_like.plot(step[rows], likelihood[rows], color=color, linestyle=style, linewidth=2 if main else 0.8,
-                       label=chain_label(k, temperatures), zorder=3 - 0.01 * k)     # chaîne 0 au-dessus
-    
-    if burn_in_end is not None and step.min() < burn_in_end:
-        plot_like.axvspan(step.min(), burn_in_end - 0.5, color='0.5', alpha=0.12, linewidth=0,
-                          zorder=0, label='burn-in')
-    
-    layout_chain_likelihood(plot_like)
+        for axe, part in ((plot_burn, x < cut), (plot_post, x >= cut)):
+            if part.any():
+                axe.plot(x[part], y[part], color=color, linestyle=style, linewidth=2 if main else 0.8,
+                         label=chain_label(k, temperatures), zorder=3 - 0.01 * k)    # chaîne 0 au-dessus
+
+    plot_post.set_xlim(cut - 0.5, step.max() + 0.5)
+    for axe in (plot_burn, plot_post):
+        axe.set_in_layout(axe is plot_post or has_burn)
+    plot_burn.set_visible(has_burn)
+    if has_burn:
+        plot_burn.set_xlim(step.min() - 0.5, cut - 0.5)
+
+    layout_chain_likelihood(plot_burn, plot_post, plot_legend=plot_legend)
 
 
-def layout_chain_likelihood(plot_like):
-    
-    plot_like.set_ylabel('likelihood')
-    plot_like.set_xlabel('iteration')
-    plot_like.xaxis.set_label_position('top')
-    plot_like.xaxis.set_major_formatter(FuncFormatter(lambda x, p: '{:,}'.format(int(x)).replace(",", " ")))
-    for axis, sides in ((plot_like.xaxis, ('top', 'bottom')), (plot_like.yaxis, ('left', 'right'))):
-        both = {side: True for side in sides}
-        axis.set_tick_params(which='major', direction='inout', length=5, width=1, color='black', **both)
-        axis.set_tick_params(which='minor', direction='in', length=2, width=0.5, color='black', **both)
-    plot_like.tick_params(labeltop=True, labelbottom=False)
-    
-    handles, labels = plot_like.get_legend_handles_labels()
+def layout_chain_likelihood(plot_burn, plot_post, *, plot_legend=None):
+
+    has_burn = plot_burn.get_visible()
+    first = plot_burn if has_burn else plot_post            # graphique qui porte l'axe Y de gauche
+    first.set_ylabel('likelihood')
+    plot_burn.set_xlabel('burn-in iteration')
+    plot_post.set_xlabel('post burn-in iteration' if has_burn else 'iteration')
+    plot_burn.set_facecolor('0.94')                         # burn-in en gris, comme avant la division
+
+    for axe in (plot_burn, plot_post):
+        axe.xaxis.set_label_position('top')
+        axe.xaxis.set_major_formatter(FuncFormatter(lambda x, p: '{:,}'.format(int(x)).replace(",", " ")))
+        for axis, sides in ((axe.xaxis, ('top', 'bottom')), (axe.yaxis, ('left', 'right'))):
+            both = {s: True for s in sides}
+            axis.set_tick_params(which='major', direction='inout', length=5, width=1, color='black', **both)
+            axis.set_tick_params(which='minor', direction='in', length=2, width=0.5, color='black', **both)
+        # une échelle Y par graphique, valeurs toujours à gauche : rien ne dépasse à droite de la
+        # colonne, sinon la mise en page (constrained) y laisse un vide avant l'échelle de couleur
+        axe.tick_params(labeltop=True, labelbottom=False, labelleft=False, labelright=False)
+    plot_burn.axes.tick_params(labelleft=True, labelright=False)
+    plot_post.axes.tick_params(labelleft=False, labelright=True)
+        
+
+    handles, labels = plot_post.get_legend_handles_labels()
     if handles:
-        plot_like.legend(handles, labels, loc='upper center', bbox_to_anchor=(0.5, -0.02),
-                         ncols=min(len(handles), 3), frameon=False, fontsize='small')
+        if plot_legend is None:                             # sous le graphique
+            kwargs = dict(loc='upper center', bbox_to_anchor=(0.5, -0.02))
+        else:                                               # dans un axe réservé à la légende
+            # bbox_to_anchor explicite : pyrolite impose bbox_to_anchor=(1, 1) par défaut à Axes.legend
+            # (selon sa version), ce qui décalait la légende sur le coin haut-droit de l'axe
+            kwargs = dict(loc='center', bbox_to_anchor=(0.5, 0.5))
+        legend = (plot_legend or plot_post).legend(handles, labels, ncols=min(len(handles), 3), frameon=False,
+                                                   fontsize='small', **kwargs)
+        if plot_legend is not None:
+            # entièrement dans son axe : hors du calcul des marges (matplotlib 3.6 y laissait un vide
+            # entre les graphiques t(T) et l'échelle de couleur)
+            legend.set_in_layout(False)
 
 
 # === FIG : plot_pred_ages(He, FT, sample_list) ===
